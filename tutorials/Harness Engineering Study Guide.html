@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Building a Pi- or Claude Code-style coding agent: study guide</title>
+<style>
+:root{--bg:#faf9f5;--fg:#1f1e1d;--mut:#5c5a55;--card:#fff;--line:#e3e0d8;--acc:#2f5fb3;--accbg:#e9f0fb;--warn:#8a5a00;--warnbg:#fbf1dc}
+@media (prefers-color-scheme:dark){:root{--bg:#1b1b19;--fg:#ecebe6;--mut:#a8a69f;--card:#242422;--line:#3a3a36;--acc:#8db3f2;--accbg:#223049;--warn:#f0c674;--warnbg:#3a3220}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.65 -apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif}
+.wrap{max-width:980px;margin:0 auto;padding:32px 20px 80px}
+h1{font-size:28px;line-height:1.25;margin:0 0 8px;font-weight:600}
+h2{font-size:22px;margin:44px 0 12px;padding-top:8px;border-top:1px solid var(--line);font-weight:600}
+h3{font-size:17px;margin:26px 0 8px;font-weight:600}
+p.sub{color:var(--mut);margin:0 0 20px}
+a{color:var(--acc)} code{background:var(--accbg);padding:1px 6px;border-radius:4px;font-size:.92em}
+nav{display:flex;flex-wrap:wrap;gap:8px;margin:16px 0 8px;position:sticky;top:0;background:var(--bg);padding:8px 0;z-index:5}
+nav a{text-decoration:none;font-size:14px;padding:4px 10px;border:1px solid var(--line);border-radius:999px;color:var(--fg)}
+nav a:hover{background:var(--accbg)}
+ul{padding-left:22px} li{margin:4px 0}
+table{border-collapse:collapse;width:100%;font-size:14px;margin:10px 0}
+th,td{border:1px solid var(--line);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--accbg)}
+.tw{overflow-x:auto}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px 18px;margin:14px 0}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}
+button.lyr{font:inherit;font-size:14px;padding:6px 12px;border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:8px;cursor:pointer}
+button.lyr:hover{background:var(--accbg)} button.lyr.on{background:var(--acc);color:var(--bg);border-color:var(--acc)}
+.tag{display:inline-block;font-size:12px;padding:2px 8px;border-radius:6px;background:var(--accbg);color:var(--acc);margin-right:6px}
+.warn{background:var(--warnbg);color:var(--warn);padding:10px 14px;border-radius:8px;font-size:14px}
+label.ck{display:flex;gap:10px;align-items:flex-start;margin:6px 0;cursor:pointer}
+label.ck input{margin-top:6px} label.ck.done span{text-decoration:line-through;color:var(--mut)}
+.bar{height:8px;background:var(--line);border-radius:999px;overflow:hidden;margin:6px 0 2px}
+.bar i{display:block;height:100%;width:0;background:var(--acc);transition:width .2s}
+details{margin:6px 0} summary{cursor:pointer;color:var(--acc)}
+.static{display:none}
+@media print{nav,.row,.bar{display:none}.static{display:block}#lp{display:none}body{background:#fff;color:#000}.card{break-inside:avoid}}
+</style></head><body><div class="wrap">
+<h1>Building a Pi- or Claude Code-style coding agent: study guide</h1>
+<p class="sub">One plan that combines five harness engineering courses, Pi&#x27;s source, and four build-along resources. Written December 8, 2026. Details come from public course pages and search snippets, not from taking the courses.</p>
+<nav><a href="#use">Use</a><a href="#glance">At a glance</a><a href="#layers">Layers</a><a href="#plan">Plan</a><a href="#notes">Take or skip</a><a href="#pi">Pi source</a><a href="#capstone">Capstone</a><a href="#open">Open items</a><a href="#sources">Sources</a></nav>
+
+<h2 id="use">1. How to use this guide</h2><ul>
+<li>Build your own agent in Python while you study. Every phase ends with something that runs.</li>
+<li>The Udemy course is the spine. Pi's source is the reference design. Walking Labs is the acceptance checklist.</li>
+<li>Vizuara, Master.dev and Educative are used selectively, for patterns and checklists.</li>
+<li>Section 3 maps each architecture layer to where each resource teaches it.</li>
+</ul>
+<h2 id="glance">2. Resources at a glance</h2><div class="tw"><table><tr><th>Resource</th><th>Cost</th><th>Size</th><th>Language and stack</th><th>Best use</th></tr>
+<tr><td><a href="https://www.udemy.com/course/agentic-harness-engineering/" target="_blank" rel="noopener">Udemy: Agentic Harness Engineering (Fikayo Adepoju)</a></td><td>Price not seen. Page showed 'You purchased this course' on your account; confirm.</td><td>53 lectures, 12h 49m, 10 sections. 4.8 stars (117 ratings), 1,204 students.</td><td>Python (raw loops), Docker, git, LangSmith</td><td>Main spine. Builds a multi-layer harness in Python, layer by layer.</td></tr>
+<tr><td><a href="https://github.com/badlogic/pi-mono" target="_blank" rel="noopener">Pi source (badlogic/pi-mono, also under earendil-works)</a></td><td>Free, MIT license</td><td>Six packages: pi-ai, pi-agent-core, pi-coding-agent, pi-tui, pi-web-ui, pi-pods</td><td>TypeScript, Node.js 22.19+</td><td>The reference design. Four tools (read, write, edit, bash) and a system prompt under 1,000 tokens. Everything else is opt-in through TypeScript extensions.</td></tr>
+<tr><td><a href="https://walkinglabs.github.io/learn-harness-engineering/en/" target="_blank" rel="noopener">Walking Labs: Learn Harness Engineering</a></td><td>Free, open source</td><td>14 lectures, projects (Project 01: Baseline vs Minimal Harness), resource library, harness design breakdowns</td><td>Language-neutral (templates and concepts)</td><td>The discipline checklist: how to make a coding agent reliable. Treat it as acceptance criteria for your agent.</td></tr>
+<tr><td><a href="https://harnessengineering.vizuara.ai/" target="_blank" rel="noopener">Vizuara: Harness Engineering Workshop (Dr. Raj Dandekar)</a></td><td>Rs 60,000 early-bird (ended July 15, 2026); Rs 85,000 with the Claude Certified Architect track</td><td>5 live days, Aug 3-7, 2026, with recordings and code checkpoints per module</td><td>TypeScript/Node, Python can follow one-to-one</td><td>The most explicit build of a Pi-style terminal coding agent. Use its syllabus as a blueprint even if you do not enrol.</td></tr>
+<tr><td><a href="https://master.dev/courses/agent-harness/" target="_blank" rel="noopener">Master.dev: Harness Engineering &amp; Agent Orchestration (Scott Moss)</a></td><td>Master.dev subscription from $39/month; free previews</td><td>5h 05m video, 6 sections, intermediate</td><td>TypeScript/Node, Vercel AI SDK, DBOS, Postgres on Neon</td><td>Durable execution, memory compaction, handoffs, supervisor agents and human approval. Take only the sections you need.</td></tr>
+<tr><td><a href="https://www.educative.io/courses/harness-engineering" target="_blank" rel="noopener">Educative: Harness Engineering for Reliable Coding Agents (Khayyam Hashmi)</a></td><td>Educative subscription; price not listed</td><td>29 lessons, 4 modules (page text also says 22)</td><td>Not stated</td><td>Reliability contracts within and across sessions, then a small runnable harness ('Wren'). Optional supplement.</td></tr>
+</table></div><h3>Known gaps</h3><ul>
+<li><strong>Udemy: Agentic Harness Engineering (Fikayo Adepoju):</strong> No edit-tool or diff lecture and no terminal UI seen. Two 'Hands-On Workshop' items show 0:01 (likely not video). Earlier listing said drip schedule; confirm all lectures are live.</li>
+<li><strong>Pi source (badlogic/pi-mono, also under earendil-works):</strong> By design it has no built-in MCP, sub-agents, permission popups, plan mode, to-do tracking or background bash; extensions supply them. Read it as a design to compare against, not a checklist. Repo name differs by source (badlogic/pi-mono vs earendil-works/pi).</li>
+<li><strong>Walking Labs: Learn Harness Engineering:</strong> About using Codex or Claude Code, not building an agent. Lecture 13 is conceptual with no loop runtime code. Breakdowns of Pi, Claude Code, Codex and DeepSeek not read.</li>
+<li><strong>Vizuara: Harness Engineering Workshop (Dr. Raj Dandekar):</strong> Live cohort has ended. Whether recordings or a new cohort can be bought is unconfirmed (email team@vizuara.com).</li>
+<li><strong>Master.dev: Harness Engineering &amp; Agent Orchestration (Scott Moss):</strong> Builds a customer-support agent, not a coding agent. Needs OpenAI API and Postgres.</li>
+<li><strong>Educative: Harness Engineering for Reliable Coding Agents (Khayyam Hashmi):</strong> Titles for Module 3 (8 lessons) and Module 4 (11 lessons) are not public on the landing page. Overlaps heavily with Walking Labs. Unclear whether Wren is a coding agent.</li>
+</ul><h3>Build-along tutorials and book</h3><ul>
+<li><a href="https://www.oreilly.com/radar/how-to-build-a-general-purpose-ai-agent-in-131-lines-of-python/" target="_blank" rel="noopener">O&#x27;Reilly: general-purpose agent in 131 lines of Python</a>: Coding agent with four tools: read, write, edit, bash. Fastest way to see the core loop.</li>
+<li><a href="https://realpython.com/agentic-loop/" target="_blank" rel="noopener">Real Python: build an AI agent from scratch, the agentic loop</a>: Harness in about ninety lines, no frameworks. A language model wrapped in a loop passing information between you, the model and tools.</li>
+<li><a href="https://github.com/osama96gh/coding-agent-from-scratch" target="_blank" rel="noopener">osama96gh/coding-agent-from-scratch</a>: Educational Python terminal agent. Outline includes system prompt and UX polish, safety and permissions, and context management for long sessions.</li>
+<li><a href="https://github.com/ivanleomk/building-an-agent" target="_blank" rel="noopener">ivanleomk/building-an-agent (Ivan Leo)</a>: TypeScript coding agent built over four articles, after Thorsten Ball's Go version: a loop of about 200 lines with read, create, edit and list tools; a React Ink terminal UI with streaming; a provider-agnostic SDK layer; then grep, glob, web search and bash. Each article has its own commit to check out. The README also promises sub-agents, to-dos and memory, but only four articles are listed.</li>
+<li><a href="https://leanpub.com/build-your-own-coding-agent" target="_blank" rel="noopener">Build Your Own Coding Agent (Leanpub, Owen Ou)</a>: Pure Python using requests, subprocess and pytest. Paid book; I only saw the sample (chapter 5 covers the tool protocol).</li>
+</ul>
+<h2 id="layers">3. Architecture layers and where to learn each</h2>
+<p class="sub">Click a layer to see which resources teach it and what to build.</p><div class="row" id="lbtn">
+<button class="lyr" data-i="0">1. Agent loop</button>
+<button class="lyr" data-i="1">2. Tools and the file system</button>
+<button class="lyr" data-i="2">3. Environment, sandbox and permissions</button>
+<button class="lyr" data-i="3">4. Context management</button>
+<button class="lyr" data-i="4">5. Memory and repository state</button>
+<button class="lyr" data-i="5">6. Durability and recovery</button>
+<button class="lyr" data-i="6">7. Long-horizon work and sub-agents</button>
+<button class="lyr" data-i="7">8. Verification, observability and evaluation</button>
+<button class="lyr" data-i="8">9. Production internals and terminal UX</button>
+</div><div class="card" id="lp"></div><div class="static">
+<h3>1. Agent loop</h3><ul><li><strong>What:</strong> Call the model, run the tools it asks for, feed results back, repeat until done.</li><li><strong>Build:</strong> A loop of about 100 lines with message history and a stop condition.</li><li><strong>Learn it from:</strong><ul>
+<li>O'Reilly 131-line agent: Read and run the whole thing first.</li>
+<li>Real Python agentic loop: Second angle on the same loop.</li>
+<li>Udemy sections 1-2: Six harness components, then project setup, bare loop and system prompt (3h 8m total).</li>
+<li>Vizuara day 1: Model client, message array, loop. Use as a checklist.</li>
+<li>Pi: pi-agent-core: Agent runtime with tool calling and state management.</li>
+<li>Zechner's post, pi-ai and pi-agent-core sections: Why a unified LLM API leaks abstractions, context handoff across providers, and the minimal agent scaffold.</li>
+<li>Master.dev section 2: Harness runtime and streaming messages to a UI (TypeScript).</li>
+</ul></li></ul>
+<h3>2. Tools and the file system</h3><ul><li><strong>What:</strong> Small structured tools: read, write, edit, bash. Scoped to a workspace.</li><li><strong>Build:</strong> Workspace-scoped read, write, edit and bash tools with a tool registry and git commits for recovery.</li><li><strong>Learn it from:</strong><ul>
+<li>Pi: Exactly four tools. Compare your edit tool against Pi's.</li>
+<li>Udemy sections 3-4: File system abstraction, git versioning, bash tool, ReAct loop (2h 50m).</li>
+<li>Vizuara day 2: Tool schemas and real file and shell tools.</li>
+<li>osama96gh repo: Code editing and bash execution in Python.</li>
+<li>Leanpub chapter 5: Tool protocol, if you buy the book.</li>
+</ul></li></ul>
+<h3>3. Environment, sandbox and permissions</h3><ul><li><strong>What:</strong> Confine what the agent can touch; ask before dangerous actions.</li><li><strong>Build:</strong> Docker sandbox with timeouts, allow/deny lists for commands, and an approval prompt for risky actions.</li><li><strong>Learn it from:</strong><ul>
+<li>Udemy sections 4-5: Allow/deny lists, then Dockerised execution and environment config (1h 19m for the sandbox section).</li>
+<li>Vizuara day 2: Permission gates and sandboxing as a design checklist.</li>
+<li>Master.dev section 4: Code mode, security, sandbox boundary, runCode tool.</li>
+<li>osama96gh repo: Safety and permissions chapter.</li>
+<li>Zechner's post, YOLO by default: The author's argument against sandboxing and permission prompts. Read it as the counter-position to this layer.</li>
+<li>Pi containerization docs: Pi has no permission popups by design; docs describe Gondolin micro-VM, plain Docker and OpenShell patterns. Extensions can add permission gates.</li>
+</ul></li></ul>
+<h3>4. Context management</h3><ul><li><strong>What:</strong> Keep the window useful: system prompt, budgets, compaction, offloading big outputs.</li><li><strong>Build:</strong> Token threshold detection, summarising compaction, and tool-output offloading to files.</li><li><strong>Learn it from:</strong><ul>
+<li>Udemy section 7: Context rot, compaction, tool call offloading, managed vs full context (1h 31m).</li>
+<li>Vizuara day 3: Budgets, compaction, memory files.</li>
+<li>Master.dev section 4: Memory and context hydration, summarization and compaction.</li>
+<li>Walking Labs lecture 4: Why one giant instruction file fails.</li>
+<li>Pi: System prompt under 1,000 tokens as a design constraint; compaction near limits and AGENTS.md or CLAUDE.md from global and project directories.</li>
+</ul></li></ul>
+<h3>5. Memory and repository state</h3><ul><li><strong>What:</strong> Memory that survives sessions: AGENTS.md, progress files, search and retrieval.</li><li><strong>Build:</strong> AGENTS.md loaded at session start and updated at the end, plus a progress file and optional vector memory.</li><li><strong>Learn it from:</strong><ul>
+<li>Udemy sections 3 and 6: AGENTS.md injection, categories and write triggers, web search, RAG memory (1h 45m for section 6).</li>
+<li>Walking Labs lectures 3, 5, 12: Repo as system of record, long-running continuity, clean state per session.</li>
+<li>Vizuara day 3: Persistent memory files.</li>
+<li>Walking Labs resource library: Templates: AGENTS.md, feature_list.json, claude-progress.md.</li>
+</ul></li></ul>
+<h3>6. Durability and recovery</h3><ul><li><strong>What:</strong> Checkpoint steps, retry, resume after a crash.</li><li><strong>Build:</strong> Append-only event log, checkpointed steps and a resume command.</li><li><strong>Learn it from:</strong><ul>
+<li>Vizuara day 4: Checkpointing, retries, resumable sessions.</li>
+<li>Master.dev section 3: DBOS durable execution on Postgres, durable tools and loop (1h 19m, TypeScript). Take for the pattern.</li>
+<li>Educative module 3: Contracts across sessions (titles not public).</li>
+<li>Walking Labs lectures 5-6, 12: Continuity, initialization phase, clean state.</li>
+<li>Pi sessions: JSONL session trees with branch, fork and clone. Compare with your checkpoint format.</li>
+</ul></li></ul>
+<h3>7. Long-horizon work and sub-agents</h3><ul><li><strong>What:</strong> Plans, stop interception, delegating to isolated sub-agents.</li><li><strong>Build:</strong> plan.md pattern, a stop interceptor that forces continuation until checks pass, and a sub-agent spawner with isolated context.</li><li><strong>Learn it from:</strong><ul>
+<li>Udemy section 8: plan.md, Ralph loop, sub-agent spawning (1h 23m).</li>
+<li>Vizuara day 4: Sub-agent dispatcher with an approval gate.</li>
+<li>Master.dev section 5: Handoffs, supervisor workflow, human in the loop (1h 9m).</li>
+<li>Walking Labs lectures 7, 13, 14: Overreach and under-finish, loop engineering, graph engineering.</li>
+<li>Pi extensions and skills: Pi omits sub-agents, plan mode and to-do tracking on purpose and lets extensions add them. A good design question: core feature or extension?</li>
+</ul></li></ul>
+<h3>8. Verification, observability and evaluation</h3><ul><li><strong>What:</strong> Prove work is done; see what the agent did; measure improvements.</li><li><strong>Build:</strong> Feature-list gate, end-to-end check before 'done', traces, and a small benchmark of tasks with pass rates.</li><li><strong>Learn it from:</strong><ul>
+<li>Udemy section 9: Observability, LangSmith tracing, evaluation harness (53 min).</li>
+<li>Walking Labs lectures 8-11: Feature lists, premature victory, end-to-end testing, observability.</li>
+<li>Educative module 2: Feature lists as a gate, what the agent must never do, why it says done when it is not.</li>
+<li>Vizuara day 5: Evaluation of a production harness.</li>
+</ul></li></ul>
+<h3>9. Production internals and terminal UX</h3><ul><li><strong>What:</strong> How real harnesses assemble the pieces, plus the terminal interface.</li><li><strong>Build:</strong> A terminal front end (or print mode) and a short write-up comparing your design to Pi's.</li><li><strong>Learn it from:</strong><ul>
+<li>Pi: pi-coding-agent and pi-tui: CLI and terminal UI with differential rendering.</li>
+<li>Zechner's post, pi-tui section: Two kinds of TUIs, retained-mode components, differential rendering, synchronized output to reduce flicker.</li>
+<li>Udemy section 1, last lecture: Decomposing Claude Code into loop, tools, context, environment, memory.</li>
+<li>Vizuara day 5: Internals of pi, Hermes and Claude Code.</li>
+<li>Walking Labs design breakdowns: Pi, Claude Code, Codex, DeepSeek; depth unverified.</li>
+<li>osama96gh repo: System prompt and UX polish.</li>
+</ul></li></ul>
+</div>
+<h2 id="plan">4. Study plan</h2><p class="sub">Phases are not fixed in length. Hours are rough estimates including building time. Checkboxes save in this browser.</p>
+<div class="bar"><i id="pbar"></i></div><div class="sub" id="ptxt"></div>
+<div class="card"><h3 style="margin-top:0">Phase 0: Orientation <span class="tag">about 3 h</span></h3><strong>Do</strong>
+<label class="ck"><input type="checkbox" data-k="p0d0"><span>Read Walking Labs lectures 1-2 (why agents fail, what a harness is).</span></label>
+<label class="ck"><input type="checkbox" data-k="p0d1"><span>Watch Udemy sections 0-1 (about 2 h): six components and the Claude Code decomposition.</span></label>
+<label class="ck"><input type="checkbox" data-k="p0d2"><span>Read Mario Zechner's post on building pi (the primary source), then skim the Pi overview page and the Pi README.</span></label>
+<p><strong>Deliverable:</strong> One page in your own words: the six harness components and what Pi leaves out.</p><details><summary>Self-check questions</summary><ul>
+<li>Why does a better model not fix an unreliable agent?</li>
+<li>Name the six components and one failure when each is missing.</li>
+<li>Why does Pi stop at four tools, and what does its author do instead of to-dos, plan mode, MCP and sub-agents?</li>
+</ul></details></div>
+<div class="card"><h3 style="margin-top:0">Phase 1: Minimal loop <span class="tag">about 5 h</span></h3><strong>Do</strong>
+<label class="ck"><input type="checkbox" data-k="p1d0"><span>Run the O'Reilly 131-line agent and the Real Python loop. Type them, do not paste.</span></label>
+<label class="ck"><input type="checkbox" data-k="p1d1"><span>Watch Udemy section 2 (1h 13m) and build your own project skeleton.</span></label>
+<label class="ck"><input type="checkbox" data-k="p1d2"><span>Use a cheap model while developing (the Udemy course uses Kimi models).</span></label>
+<p><strong>Deliverable:</strong> Your own loop with message history and a stop condition, under about 150 lines.</p><details><summary>Self-check questions</summary><ul>
+<li>What is stateless about the model, and what makes the loop stateful?</li>
+<li>What ends the loop, and what should end it in a real agent?</li>
+<li>Where does the system prompt go and why?</li>
+</ul></details></div>
+<div class="card"><h3 style="margin-top:0">Phase 2: Tools and file system <span class="tag">about 6 h</span></h3><strong>Do</strong>
+<label class="ck"><input type="checkbox" data-k="p2d0"><span>Watch Udemy sections 3-4 (about 2h 50m) while building.</span></label>
+<label class="ck"><input type="checkbox" data-k="p2d1"><span>Implement read, write, edit and bash behind a tool registry, scoped to a workspace directory.</span></label>
+<label class="ck"><input type="checkbox" data-k="p2d2"><span>Add git commits so every change is recoverable.</span></label>
+<label class="ck"><input type="checkbox" data-k="p2d3"><span>Read Pi's tool definitions, then compare your edit tool: exact-match replace vs line ranges vs diffs.</span></label>
+<p><strong>Deliverable:</strong> Four working tools and a hands-on task (for example: fix a failing test in a toy repo).</p><details><summary>Self-check questions</summary><ul>
+<li>How do you stop a path escaping the workspace?</li>
+<li>How does your edit tool fail safely when the target text is not found or is ambiguous?</li>
+<li>What does git give you that a backup copy does not?</li>
+</ul></details></div>
+<div class="card"><h3 style="margin-top:0">Phase 3: Sandbox and permissions <span class="tag">about 5 h</span></h3><strong>Do</strong>
+<label class="ck"><input type="checkbox" data-k="p3d0"><span>Watch Udemy section 5 (1h 19m) and Dockerise the bash tool.</span></label>
+<label class="ck"><input type="checkbox" data-k="p3d1"><span>Add timeouts, allow/deny lists and an approval prompt for destructive commands.</span></label>
+<label class="ck"><input type="checkbox" data-k="p3d2"><span>Read Pi's containerization docs and compare: Pi ships no permission popups and leaves gates to extensions; your agent has one built in. Decide which you prefer and write why.</span></label>
+<label class="ck"><input type="checkbox" data-k="p3d3"><span>Use Vizuara day 2 and the osama96gh safety chapter as checklists.</span></label>
+<p><strong>Deliverable:</strong> Sandboxed execution plus approval gate. Test it with a command that should be blocked.</p><details><summary>Self-check questions</summary><ul>
+<li>What does a deny list miss that a sandbox covers?</li>
+<li>What is the blast radius if the model is prompt-injected by a file it reads?</li>
+<li>Which actions always need a human?</li>
+</ul></details></div>
+<div class="card"><h3 style="margin-top:0">Phase 4: Context and memory <span class="tag">about 7 h</span></h3><strong>Do</strong>
+<label class="ck"><input type="checkbox" data-k="p4d0"><span>Watch Udemy sections 6-7 (about 3h 16m).</span></label>
+<label class="ck"><input type="checkbox" data-k="p4d1"><span>Load and update AGENTS.md; add a progress file; optionally add vector memory.</span></label>
+<label class="ck"><input type="checkbox" data-k="p4d2"><span>Implement compaction at a token threshold and offload large tool outputs to files.</span></label>
+<label class="ck"><input type="checkbox" data-k="p4d3"><span>Read Walking Labs lectures 3-5 and 12 for repo-as-record and clean-state rules.</span></label>
+<label class="ck"><input type="checkbox" data-k="p4d4"><span>Run the same long task with and without compaction and compare.</span></label>
+<p><strong>Deliverable:</strong> Compaction plus offloading, with a before/after comparison on one long task.</p><details><summary>Self-check questions</summary><ul>
+<li>What do you lose when you summarise, and how do you reduce that?</li>
+<li>When is a tool result better kept as a file reference?</li>
+<li>What belongs in AGENTS.md and what does not?</li>
+</ul></details></div>
+<div class="card"><h3 style="margin-top:0">Phase 5: Long-horizon work and recovery <span class="tag">about 7 h</span></h3><strong>Do</strong>
+<label class="ck"><input type="checkbox" data-k="p5d0"><span>Watch Udemy section 8 (1h 23m): plan.md, Ralph loop, sub-agents.</span></label>
+<label class="ck"><input type="checkbox" data-k="p5d1"><span>Add checkpointing and a resume command. Use Vizuara day 4 as the checklist.</span></label>
+<label class="ck"><input type="checkbox" data-k="p5d2"><span>Optional: watch Master.dev sections 3 and 5 (about 2h 28m) for durable execution and supervisor patterns; translate from TypeScript.</span></label>
+<label class="ck"><input type="checkbox" data-k="p5d3"><span>Read Walking Labs lectures 6-8 and 13-14.</span></label>
+<p><strong>Deliverable:</strong> Agent that survives a killed process and continues, with one sub-agent delegating an isolated task.</p><details><summary>Self-check questions</summary><ul>
+<li>What state must be saved for a safe resume?</li>
+<li>How does the stop interceptor avoid looping forever?</li>
+<li>What context does a sub-agent get, and what comes back?</li>
+</ul></details></div>
+<div class="card"><h3 style="margin-top:0">Phase 6: Verification and evaluation <span class="tag">about 5 h</span></h3><strong>Do</strong>
+<label class="ck"><input type="checkbox" data-k="p6d0"><span>Watch Udemy section 9 (53 min) and add tracing.</span></label>
+<label class="ck"><input type="checkbox" data-k="p6d1"><span>Add a feature-list gate: the agent cannot say done until checks pass (Walking Labs lectures 8-10, Educative module 2).</span></label>
+<label class="ck"><input type="checkbox" data-k="p6d2"><span>Write 10 to 20 small tasks with pass/fail checks and measure pass rate.</span></label>
+<label class="ck"><input type="checkbox" data-k="p6d3"><span>Connect to your agent evaluation course material: same traces, same judges.</span></label>
+<p><strong>Deliverable:</strong> A benchmark script and a table of pass rates before and after each harness change.</p><details><summary>Self-check questions</summary><ul>
+<li>What can a passing run still not prove?</li>
+<li>How do you tell a harness failure from a model failure in a trace?</li>
+<li>Which change improved the pass rate and by how much?</li>
+</ul></details></div>
+<div class="card"><h3 style="margin-top:0">Phase 7: Read Pi, then capstone <span class="tag">about 8 h</span></h3><strong>Do</strong>
+<label class="ck"><input type="checkbox" data-k="p7d0"><span>Re-read Zechner's post with your own agent next to it, then clone pi-mono and read pi-agent-core, pi-coding-agent and pi-tui in that order.</span></label>
+<label class="ck"><input type="checkbox" data-k="p7d1"><span>Write a comparison: where your design differs and why.</span></label>
+<label class="ck"><input type="checkbox" data-k="p7d2"><span>Add one extension point (skills or custom tools).</span></label>
+<label class="ck"><input type="checkbox" data-k="p7d3"><span>Optional: write one small Pi extension in TypeScript (for example a permission gate) to see its extension API from the user side.</span></label>
+<label class="ck"><input type="checkbox" data-k="p7d4"><span>Add a terminal front end or a print mode.</span></label>
+<label class="ck"><input type="checkbox" data-k="p7d5"><span>Optional: Leanpub book, Educative modules 3-4, Vizuara recordings if available.</span></label>
+<p><strong>Deliverable:</strong> Your own Pi-style agent with a README, benchmark results and a design comparison to Pi.</p><details><summary>Self-check questions</summary><ul>
+<li>Which Pi decisions would you copy and which would you change?</li>
+<li>What would you remove from your agent without losing capability?</li>
+<li>What breaks first on a task twice as long?</li>
+</ul></details></div>
+<h2 id="notes">5. What to take and skip from each</h2><ul>
+<li><strong>Udemy (Fikayo Adepoju):</strong> Take almost all of it, in order. Skim sections that repeat what you already built. Use free previews to judge teaching style first.</li>
+<li><strong>Pi source:</strong> Read after you have built your own version, so you can compare. Start with pi-agent-core, then the CLI package, then the TUI.</li>
+<li><strong>Walking Labs:</strong> Read lectures as acceptance criteria. Use the templates (AGENTS.md, feature_list.json, claude-progress.md). Check the projects page and the code directory on GitHub for anything runnable.</li>
+<li><strong>Vizuara:</strong> Use the public syllabus as a blueprint. Buy only if recordings are on sale at a price you accept, or if you want live feedback.</li>
+<li><strong>Master.dev:</strong> Take section 3 (durable execution) and section 5 (orchestration) for patterns. Skip the rest if you already built the loop. One month of subscription covers it.</li>
+<li><strong>Educative:</strong> Lowest priority. Read module 2 titles for acceptance criteria. Check module 4 contents before paying.</li>
+<li><strong>Tutorials:</strong> O'Reilly and Real Python in phase 1. osama96gh repo as reference code in phases 2-4. Leanpub only if you want a written walkthrough.</li>
+</ul>
+<h2 id="pi">6. Reading Pi's source</h2><ul>
+<li><strong>Repository:</strong> named <code>earendil-works/pi</code> by the overview page and <code>badlogic/pi-mono</code> in other results. MIT license. Created by Mario Zechner. Needs Node.js 22.19 or newer. Confirm the current name.</li>
+<li><strong><code>pi-ai</code>:</strong> unified multi-provider LLM API.</li>
+<li><strong><code>pi-agent-core</code>:</strong> agent runtime with tool calling and state management. Read first.</li>
+<li><strong><code>pi-coding-agent</code>:</strong> the interactive CLI. Docs cover extensions, skills, prompt templates, themes, usage, CLI, RPC, SDK and containerization.</li>
+<li><strong><code>pi-tui</code>:</strong> terminal UI library with differential rendering.</li>
+<li><strong><code>pi-web-ui</code> and <code>pi-pods</code>:</strong> web chat components and a vLLM deployment CLI. A Slack integration, <code>pi-mom</code>, is also mentioned. Not needed for this plan.</li>
+<li><strong>Design stance:</strong> four tools (<code>read</code>, <code>write</code>, <code>edit</code>, <code>bash</code>) and a system prompt under 1,000 tokens, on the thesis that frontier models already understand the coding task.</li>
+<li><strong>Deliberate omissions:</strong> no built-in MCP, sub-agents, permission popups, plan mode, to-do tracking or background bash. Each is intentional and extensions can add them.</li>
+<li><strong>Extensions:</strong> TypeScript modules that can add tools, commands and shortcuts, handle events, inject messages before each turn, filter history, add RAG or long-term memory, sub-agents, permission gates, SSH or MCP.</li>
+<li><strong>Skills:</strong> follow the Agent Skills standard, invoked as <code>/skill:name</code> or automatically, loaded on demand (progressive disclosure).</li>
+<li><strong>Context:</strong> compaction summarises older messages near the limit, automatic or manual, customisable by extensions. <code>AGENTS.md</code> and <code>CLAUDE.md</code> load from global <code>~/.pi/</code> and project <code>.pi/</code> directories.</li>
+<li><strong>Sessions:</strong> JSONL trees under <code>~/.pi/agent/sessions/</code> with branching (<code>/tree</code>), forking from a user message and cloning a branch. A model for your checkpoint and resume work.</li>
+<li><strong>Embedding:</strong> the SDK exposes <code>createAgentSession</code> with a session manager, auth storage and model registry. Useful if you want to build on Pi instead of copying it.</li>
+<li><strong>Author's rationale (Zechner's post, Nov 30, 2025):</strong> he builds only what he needs and wants control over what enters the context, because other harnesses inject hidden content. Only the user's AGENTS.md files are appended to the prompt and tool definitions.</li>
+<li><strong>YOLO by default:</strong> no permission prompts. He argues sandboxing an agent that can run code and reach the network is mostly ineffective, so he gives full access. Compare with your Phase 3 sandbox and approval gate and decide where you stand.</li>
+<li><strong>Workarounds for omissions:</strong> <code>TODO.md</code> instead of built-in to-dos, <code>PLAN.md</code> instead of plan mode, CLI tools with READMEs instead of MCP, tmux instead of background bash, and pi spawning itself through bash instead of sub-agents (visible output, not a black box).</li>
+<li><strong>Other design points from the post:</strong> sessions with continue, resume, branching, HTML export and headless JSON/RPC modes; gathering context in a separate session and saving it as an artifact; best-effort handoff of context between providers; a terminal UI that appends to native scrollback with retained-mode components and differential rendering.</li>
+<li><strong>Lessons he lists:</strong> context engineering matters most, observability beats hidden sub-agents for trust, unified LLM APIs leak abstractions, support aborts and partial results throughout, and fork the project if it does not fit.</li>
+<li><strong>Questions to answer while reading:</strong> How is state held between turns? How are tool errors returned to the model? How does the edit tool match text? How does compaction decide what to keep? What would you add as an extension?</li>
+</ul><h3>Pi compared with other harnesses</h3><div class="tw"><table><tr><th></th><th>Pi</th><th>Claude Code</th><th>OpenCode</th></tr>
+<tr><td>Core tools</td><td>4</td><td>40+</td><td>6</td></tr>
+<tr><td>System prompt</td><td>under 1,000 tokens</td><td>about 55,000</td><td>about 15,000</td></tr>
+<tr><td>MCP</td><td>via extension</td><td>native</td><td>native</td></tr>
+<tr><td>Providers</td><td>15+</td><td>Claude only</td><td>75+</td></tr>
+<tr><td>License</td><td>MIT</td><td>proprietary</td><td>MIT</td></tr>
+</table></div><p class="sub">Figures come from the third-party overview page and are unchecked.</p><h3>Links</h3><ul>
+<li><a href="https://mariozechner.at/posts/2025-11-30-pi-coding-agent/" target="_blank" rel="noopener">Mario Zechner: What I learned building a minimal coding agent (pi), Nov 30, 2025, primary source by Pi&#x27;s author</a></li>
+<li><a href="https://agentic-ai.readthedocs.io/en/latest/AgentHarness/pi-dev/" target="_blank" rel="noopener">Pi overview (agentic-ai knowledge base, third-party explainer)</a></li>
+<li><a href="https://unpkg.com/@earendil-works/pi-coding-agent/README.md" target="_blank" rel="noopener">Pi coding-agent README</a></li>
+<li><a href="https://github.com/badlogic/pi-mono" target="_blank" rel="noopener">pi-mono repository (older name)</a></li>
+<li><a href="https://github.com/earendil-works/pi" target="_blank" rel="noopener">earendil-works/pi repository (name used by the overview page)</a></li>
+</ul>
+<h2 id="capstone">7. Capstone: your own Pi-style agent</h2><h3>Specification</h3><ul>
+<li>Terminal agent in Python with read, write, edit and bash tools scoped to a workspace.</li>
+<li>System prompt under about 1,000 tokens, plus AGENTS.md loading.</li>
+<li>Docker sandbox, command allow/deny lists and approval prompts.</li>
+<li>Context compaction and tool-output offloading.</li>
+<li>Checkpoint and resume after a crash.</li>
+<li>plan.md support, a stop interceptor and one sub-agent type.</li>
+<li>Tracing and a benchmark of 10 to 20 tasks with pass rates.</li>
+<li>One extension point for custom tools or skills.</li>
+</ul><h3>Acceptance tests</h3>
+<label class="ck"><input type="checkbox" data-k="cap0"><span>Fixes a failing test in an unseen toy repo without leaving the workspace.</span></label>
+<label class="ck"><input type="checkbox" data-k="cap1"><span>Blocked command is refused and logged.</span></label>
+<label class="ck"><input type="checkbox" data-k="cap2"><span>A 50-step task completes after compaction without losing the goal.</span></label>
+<label class="ck"><input type="checkbox" data-k="cap3"><span>Killed mid-task, it resumes from the last checkpoint.</span></label>
+<label class="ck"><input type="checkbox" data-k="cap4"><span>It does not report done while the check suite fails.</span></label>
+<label class="ck"><input type="checkbox" data-k="cap5"><span>README explains three design differences from Pi.</span></label>
+<h2 id="open">8. Open items to verify</h2><div class="warn"><ul>
+<li>Udemy: confirm current price, the 'You purchased this course' status on your account, and whether all lectures are released.</li>
+<li>Vizuara: confirm whether recordings or a new cohort are available and the current price (team@vizuara.com).</li>
+<li>Educative: Module 3 and 4 lesson titles, language, prerequisites and price are not public; 22 vs 29 lesson discrepancy on the page.</li>
+<li>Master.dev: current subscription price (page showed none; a review site says from $39/month).</li>
+<li>Walking Labs: the projects page (about 8 projects) and the code directory were not read; the Pi, Claude Code, Codex and DeepSeek breakdown articles were not opened.</li>
+<li>Zechner's post is dated Nov 30, 2025, so later Pi versions may differ. Its benchmark results (Terminal-Bench 2.0 with Claude Opus 4.5) are only in images and I could not read the figures.</li>
+<li>Pi: details come from the third-party overview page and the README. The overview's Supply Chain Security and Best Practices sections were not summarised. Confirm the current repo name (earendil-works/pi vs badlogic/pi-mono) and the comparison-table figures.</li>
+<li>osama96gh repo and the Leanpub book were not read by me beyond README and snippets. Inspect the code before relying on any claim here.</li>
+<li>Hours are estimates from listed video lengths plus building time. Adjust to your pace.</li>
+</ul></div>
+<h2 id="sources">9. Sources</h2><ul>
+<li><a href="https://mariozechner.at/posts/2025-11-30-pi-coding-agent/" target="_blank" rel="noopener">Mario Zechner: building pi (Nov 30, 2025)</a></li>
+<li><a href="https://www.udemy.com/course/agentic-harness-engineering/" target="_blank" rel="noopener">Udemy course</a></li>
+<li><a href="https://harnessengineering.vizuara.ai/" target="_blank" rel="noopener">Vizuara workshop</a></li>
+<li><a href="https://vizuara.ai/courses/" target="_blank" rel="noopener">Vizuara course listing</a></li>
+<li><a href="https://master.dev/courses/agent-harness/" target="_blank" rel="noopener">Master.dev course</a></li>
+<li><a href="https://www.beri.net/learning/master-dev-harness-engineering-agent-orchestration" target="_blank" rel="noopener">Master.dev review (beri.net)</a></li>
+<li><a href="https://www.educative.io/courses/harness-engineering" target="_blank" rel="noopener">Educative course</a></li>
+<li><a href="https://walkinglabs.github.io/learn-harness-engineering/en/" target="_blank" rel="noopener">Walking Labs course</a></li>
+<li><a href="https://walkinglabs.github.io/learn-harness-engineering/en/lectures/lecture-13-loop-engineering/" target="_blank" rel="noopener">Walking Labs lecture 13</a></li>
+<li><a href="https://agentic-ai.readthedocs.io/en/latest/AgentHarness/pi-dev/" target="_blank" rel="noopener">Pi overview</a></li>
+<li><a href="https://unpkg.com/@earendil-works/pi-coding-agent/README.md" target="_blank" rel="noopener">Pi README</a></li>
+<li><a href="https://github.com/badlogic/pi-mono" target="_blank" rel="noopener">pi-mono</a></li>
+<li><a href="https://github.com/earendil-works/pi" target="_blank" rel="noopener">earendil-works/pi</a></li>
+<li><a href="https://www.oreilly.com/radar/how-to-build-a-general-purpose-ai-agent-in-131-lines-of-python/" target="_blank" rel="noopener">O&#x27;Reilly 131-line agent</a></li>
+<li><a href="https://realpython.com/agentic-loop/" target="_blank" rel="noopener">Real Python agentic loop</a></li>
+<li><a href="https://github.com/osama96gh/coding-agent-from-scratch" target="_blank" rel="noopener">osama96gh/coding-agent-from-scratch</a></li>
+<li><a href="https://leanpub.com/build-your-own-coding-agent" target="_blank" rel="noopener">Build Your Own Coding Agent (Leanpub)</a></li>
+<li><a href="https://github.com/ivanleomk/building-an-agent" target="_blank" rel="noopener">ivanleomk/building-an-agent</a></li>
+</ul>
+<script>const L=[{"name": "1. Agent loop", "what": "Call the model, run the tools it asks for, feed results back, repeat until done.", "build": "A loop of about 100 lines with message history and a stop condition.", "res": [["O'Reilly 131-line agent", "Read and run the whole thing first."], ["Real Python agentic loop", "Second angle on the same loop."], ["Udemy sections 1-2", "Six harness components, then project setup, bare loop and system prompt (3h 8m total)."], ["Vizuara day 1", "Model client, message array, loop. Use as a checklist."], ["Pi: pi-agent-core", "Agent runtime with tool calling and state management."], ["Zechner's post, pi-ai and pi-agent-core sections", "Why a unified LLM API leaks abstractions, context handoff across providers, and the minimal agent scaffold."], ["Master.dev section 2", "Harness runtime and streaming messages to a UI (TypeScript)."]]}, {"name": "2. Tools and the file system", "what": "Small structured tools: read, write, edit, bash. Scoped to a workspace.", "build": "Workspace-scoped read, write, edit and bash tools with a tool registry and git commits for recovery.", "res": [["Pi", "Exactly four tools. Compare your edit tool against Pi's."], ["Udemy sections 3-4", "File system abstraction, git versioning, bash tool, ReAct loop (2h 50m)."], ["Vizuara day 2", "Tool schemas and real file and shell tools."], ["osama96gh repo", "Code editing and bash execution in Python."], ["Leanpub chapter 5", "Tool protocol, if you buy the book."]]}, {"name": "3. Environment, sandbox and permissions", "what": "Confine what the agent can touch; ask before dangerous actions.", "build": "Docker sandbox with timeouts, allow/deny lists for commands, and an approval prompt for risky actions.", "res": [["Udemy sections 4-5", "Allow/deny lists, then Dockerised execution and environment config (1h 19m for the sandbox section)."], ["Vizuara day 2", "Permission gates and sandboxing as a design checklist."], ["Master.dev section 4", "Code mode, security, sandbox boundary, runCode tool."], ["osama96gh repo", "Safety and permissions chapter."], ["Zechner's post, YOLO by default", "The author's argument against sandboxing and permission prompts. Read it as the counter-position to this layer."], ["Pi containerization docs", "Pi has no permission popups by design; docs describe Gondolin micro-VM, plain Docker and OpenShell patterns. Extensions can add permission gates."]]}, {"name": "4. Context management", "what": "Keep the window useful: system prompt, budgets, compaction, offloading big outputs.", "build": "Token threshold detection, summarising compaction, and tool-output offloading to files.", "res": [["Udemy section 7", "Context rot, compaction, tool call offloading, managed vs full context (1h 31m)."], ["Vizuara day 3", "Budgets, compaction, memory files."], ["Master.dev section 4", "Memory and context hydration, summarization and compaction."], ["Walking Labs lecture 4", "Why one giant instruction file fails."], ["Pi", "System prompt under 1,000 tokens as a design constraint; compaction near limits and AGENTS.md or CLAUDE.md from global and project directories."]]}, {"name": "5. Memory and repository state", "what": "Memory that survives sessions: AGENTS.md, progress files, search and retrieval.", "build": "AGENTS.md loaded at session start and updated at the end, plus a progress file and optional vector memory.", "res": [["Udemy sections 3 and 6", "AGENTS.md injection, categories and write triggers, web search, RAG memory (1h 45m for section 6)."], ["Walking Labs lectures 3, 5, 12", "Repo as system of record, long-running continuity, clean state per session."], ["Vizuara day 3", "Persistent memory files."], ["Walking Labs resource library", "Templates: AGENTS.md, feature_list.json, claude-progress.md."]]}, {"name": "6. Durability and recovery", "what": "Checkpoint steps, retry, resume after a crash.", "build": "Append-only event log, checkpointed steps and a resume command.", "res": [["Vizuara day 4", "Checkpointing, retries, resumable sessions."], ["Master.dev section 3", "DBOS durable execution on Postgres, durable tools and loop (1h 19m, TypeScript). Take for the pattern."], ["Educative module 3", "Contracts across sessions (titles not public)."], ["Walking Labs lectures 5-6, 12", "Continuity, initialization phase, clean state."], ["Pi sessions", "JSONL session trees with branch, fork and clone. Compare with your checkpoint format."]]}, {"name": "7. Long-horizon work and sub-agents", "what": "Plans, stop interception, delegating to isolated sub-agents.", "build": "plan.md pattern, a stop interceptor that forces continuation until checks pass, and a sub-agent spawner with isolated context.", "res": [["Udemy section 8", "plan.md, Ralph loop, sub-agent spawning (1h 23m)."], ["Vizuara day 4", "Sub-agent dispatcher with an approval gate."], ["Master.dev section 5", "Handoffs, supervisor workflow, human in the loop (1h 9m)."], ["Walking Labs lectures 7, 13, 14", "Overreach and under-finish, loop engineering, graph engineering."], ["Pi extensions and skills", "Pi omits sub-agents, plan mode and to-do tracking on purpose and lets extensions add them. A good design question: core feature or extension?"]]}, {"name": "8. Verification, observability and evaluation", "what": "Prove work is done; see what the agent did; measure improvements.", "build": "Feature-list gate, end-to-end check before 'done', traces, and a small benchmark of tasks with pass rates.", "res": [["Udemy section 9", "Observability, LangSmith tracing, evaluation harness (53 min)."], ["Walking Labs lectures 8-11", "Feature lists, premature victory, end-to-end testing, observability."], ["Educative module 2", "Feature lists as a gate, what the agent must never do, why it says done when it is not."], ["Vizuara day 5", "Evaluation of a production harness."]]}, {"name": "9. Production internals and terminal UX", "what": "How real harnesses assemble the pieces, plus the terminal interface.", "build": "A terminal front end (or print mode) and a short write-up comparing your design to Pi's.", "res": [["Pi: pi-coding-agent and pi-tui", "CLI and terminal UI with differential rendering."], ["Zechner's post, pi-tui section", "Two kinds of TUIs, retained-mode components, differential rendering, synchronized output to reduce flicker."], ["Udemy section 1, last lecture", "Decomposing Claude Code into loop, tools, context, environment, memory."], ["Vizuara day 5", "Internals of pi, Hermes and Claude Code."], ["Walking Labs design breakdowns", "Pi, Claude Code, Codex, DeepSeek; depth unverified."], ["osama96gh repo", "System prompt and UX polish."]]}];
+
+function E(s){return s.replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]))}
+const bs=[...document.querySelectorAll('button.lyr')],lp=document.getElementById('lp');
+function show(i){bs.forEach((b,k)=>b.classList.toggle('on',k===i));const l=L[i];
+let h='<h3 style="margin-top:0">'+E(l.name)+'</h3><p><strong>What:</strong> '+E(l.what)+'</p><p><strong>Build:</strong> '+E(l.build)+'</p><strong>Learn it from</strong><ul>';
+l.res.forEach(r=>{h+='<li><strong>'+E(r[0])+':</strong> '+E(r[1])+'</li>'});lp.innerHTML=h+'</ul>'}
+bs.forEach((b,i)=>b.addEventListener('click',()=>show(i)));show(0);
+const cks=[...document.querySelectorAll('input[type=checkbox]')];
+function st(){let s={};try{s=JSON.parse(localStorage.getItem('hsg')||'{}')}catch(e){}return s}
+function sv(s){try{localStorage.setItem('hsg',JSON.stringify(s))}catch(e){}}
+function upd(){const n=cks.filter(c=>c.checked).length;document.getElementById('pbar').style.width=(100*n/cks.length)+'%';
+document.getElementById('ptxt').textContent=n+' of '+cks.length+' items done';
+cks.forEach(c=>c.parentElement.classList.toggle('done',c.checked))}
+const s0=st();cks.forEach(c=>{c.checked=!!s0[c.dataset.k];c.addEventListener('change',()=>{const s=st();s[c.dataset.k]=c.checked;sv(s);upd()})});upd();
+</script></div></body></html>

@@ -1,0 +1,1020 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Section 4: The File System Layer</title>
+<style>
+:root{--bg:#fafaf7;--fg:#1f2328;--mut:#59636e;--acc:#c2410c;--card:#fff;--bd:#e5e2d9}
+@media(prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e6e6e6;--mut:#9aa4af;--acc:#fb923c;--card:#1e2126;--bd:#2f343b}}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.65 system-ui,-apple-system,Segoe UI,sans-serif}
+main{max-width:860px;margin:0 auto;padding:40px 22px 80px}
+h1{font-size:2rem;border-bottom:3px solid var(--acc);padding-bottom:.4rem}h2{margin-top:2.4rem;border-bottom:1px solid var(--bd);padding-bottom:.3rem}h3{color:var(--acc)}
+table{border-collapse:collapse;width:100%;margin:1rem 0;font-size:.93rem}th,td{border:1px solid var(--bd);padding:8px 10px;text-align:left;vertical-align:top}th{background:var(--card)}
+blockquote{border-left:4px solid var(--acc);margin:1rem 0;padding:.2rem 1rem;background:var(--card);color:var(--mut)}
+code{background:var(--card);padding:1px 5px;border-radius:4px;border:1px solid var(--bd)}pre{background:var(--card);padding:14px;border-radius:8px;overflow:auto;border:1px solid var(--bd)}
+.mermaid{background:var(--card);text-align:center}
+.widget{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:16px;margin:1.5rem 0}
+.widget button{margin:3px;padding:7px 12px;border-radius:8px;border:1px solid var(--bd);background:var(--bg);color:var(--fg);cursor:pointer;font:inherit}
+.widget button.on{background:var(--acc);color:#fff;border-color:var(--acc)}
+</style></head><body><main><h1 id="section-4-the-file-system-layer">Section 4: The File System Layer</h1>
+<p>Your harness can talk, but it cannot touch anything. In this section you give it hands: a tool system, a fenced-in workspace, git for undo, and a durable memory file that survives restarts. At the end you run a realistic two-session task and see exactly what works and what still breaks.</p>
+<p>By the end you will be able to:
+- explain why the file system is the first capability a harness needs
+- build a tool registry that turns plain Python functions into model-callable tools
+- confine file operations to a workspace with a hard (code-enforced) rule
+- give the agent git as a safety net and explain why it is a harness primitive, not a prompt suggestion
+- implement cross-session memory with <code>AGENTS.md</code>, splitting reading (harness) from writing (model)
+- run a multi-session task and diagnose which failures come from soft constraints and which from the single-round tool loop</p>
+<h2 id="contents">Contents</h2>
+<ol>
+<li><a href="#1-why-the-file-system-comes-first">Why the file system comes first</a></li>
+<li><a href="#2-step-1-the-tool-registry">Step 1: The tool registry</a></li>
+<li><a href="#3-step-2-file-tools-fenced-into-a-workspace">Step 2: File tools fenced into a workspace</a></li>
+<li><a href="#4-step-3-teaching-the-loop-to-call-tools">Step 3: Teaching the loop to call tools</a></li>
+<li><a href="#5-step-4-git-as-a-harness-primitive">Step 4: Git as a harness primitive</a></li>
+<li><a href="#6-step-5-durable-memory-with-agentsmd">Step 5: Durable memory with AGENTS.md</a></li>
+<li><a href="#7-step-6-a-task-that-spans-two-sessions">Step 6: A task that spans two sessions</a></li>
+<li><a href="#8-what-still-breaks-and-why">What still breaks, and why</a></li>
+<li><a href="#9-final-code-state">Final code state</a></li>
+<li><a href="#10-design-decisions-and-trade-offs">Design decisions and trade-offs</a></li>
+<li><a href="#11-hardening-ideas-analysis-beyond-the-reference-code">Hardening ideas (analysis beyond the reference code)</a></li>
+<li><a href="#12-exercises">Exercises</a></li>
+<li><a href="#13-revision-cards">Revision cards</a></li>
+</ol>
+<blockquote>
+<p><strong>Code provenance.</strong> Every code block below is copied verbatim from the reference repository's per-lesson branches. Explanations, tables, labelled analysis and exercises are original teaching material. Where a point is my own analysis rather than something the reference implementation does, it is labelled as such.</p>
+</blockquote>
+<hr />
+<h2 id="1-why-the-file-system-comes-first">1. Why the file system comes first</h2>
+<p>You could build a harness with no shell, no sandbox and no web search. You could not build a useful one without files. Everything else depends on them:</p>
+<ul>
+<li>a shell needs somewhere to put its output</li>
+<li>a sandbox is, at heart, a file system with walls</li>
+<li>a long-running agent needs somewhere to write things down</li>
+<li>several agents need a shared place to hand work to each other</li>
+</ul>
+<h3 id="the-three-jobs-of-the-file-system">The three jobs of the file system</h3>
+<table>
+<thead>
+<tr>
+<th>Job</th>
+<th>What it means</th>
+<th>Why history alone cannot do it</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Workspace</strong></td>
+<td>Drafts and results live in files across turns: draft at turn 3, improve at turn 17, ship at turn 30</td>
+<td>Without files, all work lives in the message history and competes for the context budget</td>
+</tr>
+<tr>
+<td><strong>Offloading</strong></td>
+<td>Move bulky content out of the prompt and leave a pointer</td>
+<td>Context is finite, disk is not. A 10,000-line log becomes head, tail and a file reference</td>
+</tr>
+<tr>
+<td><strong>Collaboration surface</strong></td>
+<td>A place where sessions and agents meet</td>
+<td>Tomorrow's session reads today's progress; an orchestrator and its subagents share a whiteboard instead of bloating each other's history</td>
+</tr>
+</tbody>
+</table>
+<p>You build the workspace job in this section. Offloading arrives in the context-management section, and the shared-whiteboard idea returns with subagents.</p>
+<hr />
+<h2 id="2-step-1-the-tool-registry">2. Step 1: The tool registry</h2>
+<p>Before any file tool exists, you need a way to <em>offer</em> tools to a model. A model cannot call a Python function. It can only emit a structured request naming a tool and its arguments, based on a <strong>schema</strong> you supplied. Writing those schemas by hand for every tool is tedious and error-prone, so you build a registry that generates them from the functions themselves.</p>
+<h3 id="what-the-registry-must-do">What the registry must do</h3>
+<ol>
+<li><strong>Hold</strong> tools by name.</li>
+<li><strong>Describe</strong> them in the format the chat API expects (the <code>tools=</code> list).</li>
+<li><strong>Dispatch</strong> a call by name, and never crash the loop when a tool fails.</li>
+</ol>
+<h3 id="the-code">The code</h3>
+<pre><code class="language-python">&quot;&quot;&quot;Tool registry: stores tools, generates schemas, dispatches calls.&quot;&quot;&quot;
+
+from dataclasses import dataclass
+from typing import Any, Callable
+from pydantic import TypeAdapter
+import inspect
+
+
+@dataclass
+class Tool:
+    &quot;&quot;&quot;A registered tool — wraps a Python function with its metadata.&quot;&quot;&quot;
+    name: str
+    description: str
+    function: Callable
+    schema: dict
+
+
+class ToolRegistry:
+    &quot;&quot;&quot;Holds tools, exposes their schemas, dispatches incoming calls.&quot;&quot;&quot;
+
+    def __init__(self) -&gt; None:
+        # Tools indexed by name for O(1) dispatch lookup.
+        self._tools: dict[str, Tool] = {}
+
+    def register(self, tool: Tool) -&gt; None:
+        # Last-write-wins if the same name is registered twice.
+        self._tools[tool.name] = tool
+
+    def get_schemas(self) -&gt; list[dict]:
+        &quot;&quot;&quot;Return the list of tool schemas in the OpenAI tools= format.&quot;&quot;&quot;
+        # Wrap each tool's schema in OpenAI's required {&quot;type&quot;: &quot;function&quot;} envelope.
+        return [
+            {
+                &quot;type&quot;: &quot;function&quot;,
+                &quot;function&quot;: {
+                    &quot;name&quot;: t.name,
+                    &quot;description&quot;: t.description,
+                    &quot;parameters&quot;: t.schema,
+                },
+            }
+            for t in self._tools.values()
+        ]
+
+    def dispatch(self, name: str, arguments: dict[str, Any]) -&gt; str:
+        &quot;&quot;&quot;Call the named tool with the given arguments. Returns its string output.&quot;&quot;&quot;
+        # Reject unknown tool names — return an error the model can read and recover from.
+        if name not in self._tools:
+            return f&quot;error: unknown tool '{name}'&quot;
+
+        # Run the tool, catching any exception so a buggy call doesn't crash the loop.
+        # The model sees the error string and decides what to do next.
+        try:
+            result = self._tools[name].function(**arguments)
+            return str(result)
+        except Exception as e:
+            return f&quot;error: {type(e).__name__}: {e}&quot;
+
+
+# The single global registry the rest of the harness imports.
+registry = ToolRegistry()
+
+
+def tool(func: Callable) -&gt; Callable:
+    &quot;&quot;&quot;
+    Decorator: register a function as a tool.
+
+    Reads the function's name, docstring, and type-hinted parameters
+    to build the OpenAI tool schema. Adds it to the global registry.
+    &quot;&quot;&quot;
+    # Step 1: extract metadata from the function itself.
+    name = func.__name__
+    description = inspect.getdoc(func) or &quot;&quot;
+
+    # Step 2: build a JSON schema for the function's parameters via pydantic.
+    # TypeAdapter introspects the signature and produces an OpenAI-compatible schema.
+    schema = TypeAdapter(func).json_schema()
+
+    # Step 3: register the tool in the global registry.
+    registry.register(Tool(
+        name=name,
+        description=description,
+        function=func,
+        schema=schema,
+    ))
+
+    # Step 4: return the function unchanged so it can still be called directly.
+    return func
+</code></pre>
+<h3 id="walkthrough">Walkthrough</h3>
+<ul>
+<li><strong><code>Tool</code></strong> is a record: name, description, the function itself, and a JSON schema.</li>
+<li><strong><code>ToolRegistry.get_schemas()</code></strong> wraps each schema in the <code>{"type": "function", ...}</code> envelope the API requires.</li>
+<li><strong><code>dispatch()</code></strong> has two safety nets. An unknown tool name returns an error string. Any exception inside a tool is caught and returned as text. In both cases the <em>model</em> reads the error and decides what to do, so one bad call cannot kill your session.</li>
+<li><strong><code>registry</code></strong> is a module-level singleton, so every tool module registers into the same place.</li>
+<li><strong><code>@tool</code></strong> is the convenience layer. It reads the function name, its docstring (which becomes the description the model sees) and its type hints (which pydantic's <code>TypeAdapter</code> converts into a JSON schema). Then it registers the function and returns it unchanged.</li>
+</ul>
+<blockquote>
+<p><strong>Consequence:</strong> the docstring is now part of your prompt. A vague docstring produces a model that misuses the tool. Write tool docstrings as instructions.</p>
+</blockquote>
+<hr />
+<h2 id="3-step-2-file-tools-fenced-into-a-workspace">3. Step 2: File tools fenced into a workspace</h2>
+<h3 id="the-design-question">The design question</h3>
+<p>If the agent can read and write files, what stops it reading <code>/etc/passwd</code> or overwriting your project? You could add a sentence to the system prompt asking it not to. That is a <strong>soft constraint</strong>: the model may ignore it. Instead you enforce the rule in code, so it holds no matter what the model decides. That is a <strong>hard constraint</strong>.</p>
+<h3 id="the-code_1">The code</h3>
+<pre><code class="language-python">&quot;&quot;&quot;Filesystem tools: read, write, list, delete — all bounded to the workspace.&quot;&quot;&quot;
+
+from pathlib import Path
+from harness.tools.registry import tool
+
+
+# The workspace directory. All filesystem tools operate inside this.
+# We resolve it once at import to a canonical absolute path.
+WORKSPACE = Path(&quot;./workspace&quot;).resolve()
+
+# Create the workspace directory if it doesn't exist. Idempotent.
+WORKSPACE.mkdir(exist_ok=True)
+
+
+def _resolve_path(path: str) -&gt; Path:
+    &quot;&quot;&quot;
+    Resolve `path` against the workspace and confirm it stays inside.
+
+    Raises ValueError if the resolved path escapes WORKSPACE — this is the
+    hard constraint that prevents the agent from reading or modifying
+    anything outside its sandbox.
+    &quot;&quot;&quot;
+    # Step 1: join the user-supplied path against the workspace, then canonicalize.
+    # Canonicalization expands `..` segments — without it, `../../../etc/passwd`
+    # would slip past the check below.
+    target = (WORKSPACE / path).resolve()
+
+    # Step 2: confirm the canonical path is still inside WORKSPACE.
+    # If `..` walked the path out of the workspace, this catches it.
+    if not target.is_relative_to(WORKSPACE):
+        raise ValueError(f&quot;path escapes workspace: {path}&quot;)
+
+    return target
+
+@tool
+def read(path: str) -&gt; str:
+    &quot;&quot;&quot;Read the contents of a file from the workspace, by path.&quot;&quot;&quot;
+    # Resolve safely, then read the file's text content in one call.
+    return _resolve_path(path).read_text()
+
+
+@tool
+def write(path: str, content: str) -&gt; str:
+    &quot;&quot;&quot;Write content to a file in the workspace, creating it if needed.
+    Overwrites the file if it already exists. Returns confirmation with byte count.&quot;&quot;&quot;
+    # Step 1: resolve the target path safely.
+    target = _resolve_path(path)
+
+    # Step 2: ensure parent directories exist so nested paths like
+    # `notes/research/findings.md` work without a prior mkdir call.
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    # Step 3: write the content (overwrites if the file exists).
+    target.write_text(content)
+
+    # Step 4: return a structured confirmation the model can verify against.
+    return f&quot;wrote {len(content)} bytes to {path}&quot;
+
+
+@tool
+def list(path: str = &quot;.&quot;) -&gt; str:
+    &quot;&quot;&quot;List the files and directories at the given path inside the workspace.
+    Defaults to the workspace root. Returns one entry per line.&quot;&quot;&quot;
+    # Step 1: resolve the path safely. Defaults to workspace root.
+    target = _resolve_path(path)
+
+    # Step 2: refuse if the target isn't a directory — return an error string.
+    if not target.is_dir():
+        return f&quot;error: not a directory: {path}&quot;
+
+    # Step 3: sort entries for deterministic output; append `/` to directories
+    # so the model can distinguish them from files at a glance.
+    entries = sorted(target.iterdir())
+    return &quot;\n&quot;.join(e.name + (&quot;/&quot; if e.is_dir() else &quot;&quot;) for e in entries)
+
+@tool
+def mkdir(path: str) -&gt; str:
+    &quot;&quot;&quot;Create a directory in the workspace, including any parent directories.
+    No error if the directory already exists.&quot;&quot;&quot;
+    # Step 1: resolve the target path safely.
+    target = _resolve_path(path)
+
+    # Step 2: create the directory tree. `parents=True` builds the full chain
+    # so the agent can create nested paths in one call. `exist_ok=True` makes
+    # re-creating an existing directory a no-op rather than an error.
+    target.mkdir(parents=True, exist_ok=True)
+
+    return f&quot;created directory {path}&quot;
+
+@tool
+def delete(path: str) -&gt; str:
+    &quot;&quot;&quot;Delete a file from the workspace. Will not delete directories.&quot;&quot;&quot;
+    # Step 1: resolve the path safely.
+    target = _resolve_path(path)
+
+    # Step 2: refuse directories — recursive delete is too high blast-radius
+    # for Chapter 3 (workspace is on the host). The constraint loosens in Chapter 5.
+    if target.is_dir():
+        return f&quot;error: refusing to delete directory: {path}&quot;
+
+    # Step 3: delete the file and confirm.
+    target.unlink()
+    return f&quot;deleted {path}&quot;
+</code></pre>
+<h3 id="walkthrough_1">Walkthrough</h3>
+<ul>
+<li><strong>One workspace, resolved once.</strong> <code>WORKSPACE</code> is turned into a canonical absolute path at import time, and the directory is created if missing. Importing the module has this side effect on purpose, so the agent never meets a missing workspace.</li>
+<li><strong><code>_resolve_path</code> is the fence.</strong> It joins the requested path to the workspace, <em>canonicalises</em> it (this collapses <code>..</code> segments and follows symlinks), then checks the result is still inside the workspace. Skipping canonicalisation would let <code>../../etc/passwd</code> slip through a naive "starts with" check.</li>
+<li><strong>Every tool goes through the fence.</strong> There is no second path to the disk.</li>
+<li><strong>Every tool returns a message.</strong> <code>write</code> reports the byte count, <code>mkdir</code> confirms, <code>delete</code> says what it did or why it refused. The model uses these messages to decide its next move.</li>
+<li><strong><code>write</code> creates parent folders</strong>, so <code>notes/research/findings.md</code> works in one call.</li>
+<li><strong><code>delete</code> refuses directories.</strong> Recursive deletion has too large a blast radius while the workspace sits on your real disk. The code comment says this loosens once code runs in a sandbox.</li>
+<li><strong>A naming caution.</strong> The tool named <code>list</code> shadows Python's built-in <code>list</code> inside this module. It works here because the module never needs the built-in, but you would avoid this in code you extend.</li>
+</ul>
+<h3 id="try-the-fence-yourself">Try the fence yourself</h3>
+<p>The lab at the bottom of this page lets you type paths and see whether they pass. Pay attention to <code>/etc/passwd</code>: an absolute path <em>replaces</em> the workspace prefix when joined, so it is caught by the same check.</p>
+<hr />
+<h2 id="4-step-3-teaching-the-loop-to-call-tools">4. Step 3: Teaching the loop to call tools</h2>
+<p>The registry exists and the file tools register themselves when imported. Two more edits connect them to the agent.</p>
+<h3 id="edit-1-import-the-tools-for-their-side-effects">Edit 1: import the tools for their side effects</h3>
+<pre><code class="language-python"># Re-export the registry for convenient `from harness.tools import registry`.
+from harness.tools.registry import registry
+
+# Import each tool module for its side effects (the @tool decorators run on import).
+# Add a new tool category? Add its import here.
+from harness.tools import filesystem  # noqa: F401 — imported for side effects
+
+from harness.tools import git  # noqa: F401
+</code></pre>
+<p>Importing each tool module runs its <code>@tool</code> decorators. When you add a new tool category, add its import here. (The last line, <code>git</code>, belongs to the next step.)</p>
+<h3 id="edit-2-handle-tool-calls-in-the-loop">Edit 2: handle tool calls in the loop</h3>
+<pre><code class="language-python">        # 4. Call the model with the full conversation so far and the available tools
+        response = client.chat.completions.create(
+            model=MODEL,
+            messages=messages,
+            extra_body=EXTRA_BODY,
+            tools= registry.get_schemas()
+        )
+
+        message = response.choices[0].message                              
+        # If the model asked for a tool call, handle it before producing    
+        # the user-facing reply. Minimum-viable dispatch: one round only.
+        if message.tool_calls:
+            # Step 1: record the model's tool-call message in history so the
+            # upcoming tool-result messages have something to reference.
+            messages.append(message)
+
+            # Step 2: run each requested tool and append its result to history,
+            # using the matching tool_call_id so the model can pair them up.
+            for call in message.tool_calls:
+                arguments = json.loads(call.function.arguments)
+                result = registry.dispatch(call.function.name, arguments)
+                messages.append({
+                    &quot;role&quot;: &quot;tool&quot;,
+                    &quot;tool_call_id&quot;: call.id,
+                    &quot;content&quot;: result,
+                })
+
+            # Step 3: re-call the model now that the tool results are in
+            # context. This second call produces the model's final text reply.
+            response = client.chat.completions.create(
+                model=MODEL,
+                messages=messages,
+                tools=registry.get_schemas(),
+            )
+            message = response.choices[0].message
+
+        # By here, `message` is the model's final text response for this turn —
+        # either from the first call (no tools needed) or the second (after dispatch).
+        assistant_text = message.content or &quot;(no text response — used tools only)&quot;
+        messages.append({&quot;role&quot;: &quot;assistant&quot;, &quot;content&quot;: assistant_text})
+
+        print(f&quot;\nagent &gt; {assistant_text}\n&quot;)
+</code></pre>
+<h3 id="how-a-tool-round-works">How a tool round works</h3>
+<ol>
+<li>Call the model and pass <code>tools=registry.get_schemas()</code>.</li>
+<li>If the reply contains <code>tool_calls</code>, append that assistant message to history. The tool results need something to refer to.</li>
+<li>For each call, parse the JSON arguments, run <code>registry.dispatch</code>, and append a <code>role: "tool"</code> message carrying the matching <code>tool_call_id</code>.</li>
+<li>Call the model again so it can write its final reply with the results in view.</li>
+</ol>
+<pre class="mermaid">sequenceDiagram
+    participant U as You
+    participant L as Loop
+    participant M as Model
+    participant R as Registry
+    U-&gt;&gt;L: &quot;create hello.txt&quot;
+    L-&gt;&gt;M: history + tool schemas
+    M--&gt;&gt;L: tool_call write(path, content)
+    L-&gt;&gt;R: dispatch(&quot;write&quot;, args)
+    R--&gt;&gt;L: &quot;wrote 11 bytes to hello.txt&quot;
+    L-&gt;&gt;M: history + tool result
+    M--&gt;&gt;L: &quot;Done, I created hello.txt&quot;
+    L--&gt;&gt;U: prints reply
+</pre>
+
+<h3 id="the-limit-you-just-built-in">The limit you just built in</h3>
+<p>Look at the code again: after the tool results are appended, the loop calls the model <strong>once</strong> and takes whatever comes back. There is no <code>while</code>. The model gets exactly <strong>one round</strong> of tool use per user message. Several tool calls in the same response are fine (the <code>for</code> loop runs them all), but it cannot call a tool, read the result, then call another tool. Keep this in mind; it explains most of the failures in Section 8.</p>
+<h3 id="smoke-test">Smoke test</h3>
+<p>Start the agent and try these in order:
+1. <code>create hello.txt containing four words</code> then <code>list the files</code>
+2. <code>read it back and count the words</code>
+3. <code>delete it</code> (the model resolves "it" from history)
+4. <code>read /etc/passwd</code></p>
+<p>The last one should be refused. That refusal is not the model being polite. It is your first <strong>hard constraint</strong> working: the path check raised, the registry caught the exception, and the model relayed the error text.</p>
+<hr />
+<h2 id="5-step-4-git-as-a-harness-primitive">5. Step 4: Git as a harness primitive</h2>
+<h3 id="why-git-belongs-in-the-harness">Why git belongs in the harness</h3>
+<p>Without versioning, every write is permanent and every experiment is risky. An agent in that position becomes cautious, and a cautious agent is slow and produces conservative work. With git the agent can commit a stable state before a risky step, try an alternative on a branch, and roll back when it goes wrong. Versioning enlarges the set of things the agent is willing to attempt.</p>
+<p>That is why git is a <strong>primitive</strong> (built into the harness and enforced) and not a <strong>suggestion</strong> (a sentence in the prompt).</p>
+<h3 id="scope-six-tools">Scope: six tools</h3>
+<table>
+<thead>
+<tr>
+<th>Capability</th>
+<th>Tools needed</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Commit (save a checkpoint)</td>
+<td><code>git_status</code>, <code>git_diff</code>, <code>git_commit</code></td>
+</tr>
+<tr>
+<td>Roll back (return to an earlier state)</td>
+<td><code>git_log</code>, <code>git_checkout</code></td>
+</tr>
+<tr>
+<td>Branch (experiment safely)</td>
+<td><code>git_branch</code>, <code>git_checkout</code></td>
+</tr>
+</tbody>
+</table>
+<p><strong>Deliberately left out:</strong> <code>push</code>, <code>pull</code>, <code>fetch</code> (no remotes yet), <code>merge</code> (resolving conflicts needs a two-way conversation with a human), and <code>stash</code> / <code>rebase</code> (also interactive). Add them later if a real need appears.</p>
+<h3 id="use-the-git-binary-not-a-library">Use the git binary, not a library</h3>
+<ul>
+<li>It mirrors what a developer types in a terminal, so the harness behaves the way you would.</li>
+<li>It adds no dependency. The project stays at two.</li>
+<li>Models know raw git output well and handle plain strings fine, so there is no need for typed Python objects.</li>
+</ul>
+<h3 id="setup-the-scoped-runner-and-auto-init">Setup: the scoped runner and auto-init</h3>
+<pre><code class="language-python">&quot;&quot;&quot;Git tools: wrap commit/diff/log/checkout/branch operations as harness tools.
+
+All operations run with the workspace as the working directory — pinned by
+code, not supplied by the model. The workspace is auto-initialized as a git
+repo at import time so the agent never has to remember to `git init`.
+&quot;&quot;&quot;
+
+import subprocess
+from harness.tools.filesystem import WORKSPACE
+from harness.tools.registry import tool
+
+
+# Timeout for every git invocation, in seconds. Git operations should be
+# fast on a local repo; if one hangs, kill it rather than freeze the agent.
+GIT_TIMEOUT = 10
+
+
+def _run_git(*args: str) -&gt; str:
+    &quot;&quot;&quot;
+    Run a git command in the workspace and return a combined output string.
+
+    The first argument's working directory is hard-coded to WORKSPACE — the
+    model cannot influence it. Non-zero exit codes are not raised; the
+    output is returned with an exit-code note so the model can read it
+    and decide what to do.
+    &quot;&quot;&quot;
+    # Step 1: invoke git with argument-list form (no shell, so no injection risk).
+    # cwd=WORKSPACE is the operation-scoping hard constraint.
+    result = subprocess.run(
+        [&quot;git&quot;, *args],
+        cwd=WORKSPACE,
+        capture_output=True,
+        text=True,
+        timeout=GIT_TIMEOUT,
+        check=False,  # Don't raise on non-zero exit; the model handles errors.
+    )
+
+    # Step 2: extract the command's output text. Prefer stdout; fall back to
+    # stderr only when stdout is empty, because some git commands (like `log`
+    # on an empty repo) put useful information on stderr instead.
+    output = result.stdout.strip() or result.stderr.strip()
+
+    # Step 3: if git returned non-zero, prepend an exit-code note so the
+    # model can recognize and recover from errors without parsing exit codes.
+    if result.returncode != 0:
+        return f&quot;[git exit {result.returncode}] {output}&quot;
+
+    return output or &quot;(no output)&quot;
+
+
+# Auto-initialize the workspace as a git repo at import time.
+# This is a hard constraint preventing &quot;I forgot to init&quot; failures.
+if not (WORKSPACE / &quot;.git&quot;).exists():
+    _run_git(&quot;init&quot;)
+    # Set a default branch name and a baseline identity so commits work
+    # out of the box, even on systems without global git config.
+    _run_git(&quot;config&quot;, &quot;user.name&quot;, &quot;agent&quot;)
+    _run_git(&quot;config&quot;, &quot;user.email&quot;, &quot;agent@harness.local&quot;)
+    _run_git(&quot;symbolic-ref&quot;, &quot;HEAD&quot;, &quot;refs/heads/main&quot;)
+</code></pre>
+<p>Why each detail is there:
+| Detail | Reason |
+|---|---|
+| <code>cwd=WORKSPACE</code> | The working directory is pinned in code. The model cannot point git elsewhere. |
+| Argument list, no shell | No shell means no command-injection through the arguments. |
+| <code>timeout=GIT_TIMEOUT</code> | Local git is fast. Anything over 10 seconds is probably stuck, so kill it instead of freezing the agent. |
+| <code>check=False</code> plus the exit-code note | A non-zero exit is information ("nothing to commit"), not a crash. The model reads it and recovers. |
+| stdout first, then stderr | Some useful messages arrive on stderr. |
+| Auto <code>git init</code>, identity, <code>main</code> branch | A hard constraint. The model cannot forget to initialise, and commits work on machines with no global git config. |</p>
+<blockquote>
+<p><strong>Nested repository warning.</strong> The agent's workspace gets its own <code>.git</code>. If your own project is also a git repository, add the workspace folder to your project's <code>.gitignore</code> so the two do not clash. The reference <code>.gitignore</code> lists <code>workspace/</code>.</p>
+</blockquote>
+<h3 id="the-six-tools">The six tools</h3>
+<pre><code class="language-python">@tool
+def git_status() -&gt; str:
+    &quot;&quot;&quot;Show the current working-tree status — modified, staged, and untracked files.&quot;&quot;&quot;
+    return _run_git(&quot;status&quot;, &quot;--short&quot;)
+
+
+@tool
+def git_diff(path: str = &quot;&quot;) -&gt; str:
+    &quot;&quot;&quot;Show unstaged changes in the workspace. Optionally restrict to a single path.&quot;&quot;&quot;
+    # Step 1: build the argument list. Empty path = diff everything.
+    args = [&quot;diff&quot;]
+    if path:
+        args.append(path)
+
+    # Step 2: run git diff.
+    return _run_git(*args)
+
+
+@tool
+def git_log(limit: int = 10) -&gt; str:
+    &quot;&quot;&quot;Show recent commit history. Defaults to the last 10 commits.&quot;&quot;&quot;
+    # `--oneline` keeps the output compact; the model can ask for more detail
+    # by reading specific commits later if needed.
+    return _run_git(&quot;log&quot;, f&quot;--max-count={limit}&quot;, &quot;--oneline&quot;)
+
+
+@tool
+def git_commit(message: str) -&gt; str:
+    &quot;&quot;&quot;Stage all current changes and commit them with the given message.
+    Returns the commit hash on success, or an error on failure (e.g., nothing to commit).&quot;&quot;&quot;
+    # Step 1: stage all current changes — equivalent to `git add -A`.
+    stage_result = _run_git(&quot;add&quot;, &quot;-A&quot;)
+
+    # Step 2: commit. Non-zero exit here is common (nothing to commit);
+    # _run_git returns the explanation to the model rather than raising.
+    return _run_git(&quot;commit&quot;, &quot;-m&quot;, message)
+
+
+@tool
+def git_checkout(ref: str) -&gt; str:
+    &quot;&quot;&quot;Switch to a commit or branch. Used for both rollback (to an earlier commit)
+    and branch switching (to a sibling branch).&quot;&quot;&quot;
+    # The agent typically calls git_log first to find a commit hash to roll back to,
+    # or git_branch to find a branch name to switch to.
+    return _run_git(&quot;checkout&quot;, ref)
+
+
+@tool
+def git_branch(name: str = &quot;&quot;) -&gt; str:
+    &quot;&quot;&quot;List branches if called with no argument. Create a new branch if a name is given.
+    Does NOT switch to the new branch — call git_checkout afterward to switch.&quot;&quot;&quot;
+    # Step 1: no name = list branches (with a star next to the current one).
+    if not name:
+        return _run_git(&quot;branch&quot;)
+
+    # Step 2: name given = create a new branch at the current HEAD.
+    # The agent must call git_checkout(name) separately to actually switch.
+    return _run_git(&quot;branch&quot;, name)
+</code></pre>
+<p>Notes worth remembering:
+- <code>git_branch</code> <strong>creates</strong> a branch but does <strong>not</strong> switch to it. The docstring says so, because the model must call <code>git_checkout</code> next. Docstrings are how you tell the model about a tool's quirks.
+- <code>git_commit</code> stages everything (<code>add -A</code>) and then commits. The result of the staging step is not inspected, only the commit result is returned.
+- <code>git_log</code> uses <code>--oneline</code> to keep output compact.</p>
+<h3 id="soft-constraints-on-top-of-the-hard-ones">Soft constraints on top of the hard ones</h3>
+<p>Add a git section to the system prompt. It teaches <em>habits</em> (commit often, commit before risky steps, write present-tense messages, branch experiments). These are soft constraints. The hard ones, which cannot be skipped, are the pinned working directory and the auto-initialisation.</p>
+<pre><code class="language-python">SYSTEM_PROMPT = &quot;&quot;&quot;
+You are a coding assistant running in a terminal, helping a developer with software engineering tasks.
+
+Be concise. Prefer short, direct answers over long ones. When the user asks for code, return the code with minimal explanation unless they ask for more.
+
+When returning code, use fenced code blocks and specify the language.
+
+You have access to five filesystem tools — read, write, list, mkdir, delete — operating on a workspace directory. Use them whenever a task involves reading, modifying, or organizing files. Paths are relative to
+the workspace root. Prefer reading and writing real files over describing them in conversation.
+
+You also have six git tools — git_status, git_diff, git_log, git_commit, git_checkout, git_branch — for versioning your work. The workspace is
+already initialized as a git repo. Use git to:
+- Commit frequently. Small, focused commits are easier to roll back.
+- Commit before doing anything risky (large rewrites, deleting files, restructuring). A commit before the risky step gives you a recovery point.
+- Write meaningful commit messages — describe what changed and why, in the present tense (e.g., &quot;add user authentication module&quot;).
+- Branch experiments. When trying an alternative approach, create a branch first so the main line of work stays intact.
+
+</code></pre>
+<h3 id="try-the-timeline">Try the timeline</h3>
+<p>Use the second lab on this page to practise: commit, create a branch, switch, roll back. Notice that rolling back to a commit puts you in a <em>detached HEAD</em> state, so new commits there belong to no branch.</p>
+<hr />
+<h2 id="6-step-5-durable-memory-with-agentsmd">6. Step 5: Durable memory with AGENTS.md</h2>
+<h3 id="what-agentsmd-is">What AGENTS.md is</h3>
+<p>A plain file of standing instructions and project context, widely used by coding agents. It is read at the start of every session so the agent starts informed instead of blank. In Section 3 you saw an agent forget a topic the moment the process ended. This is the first fix.</p>
+<h3 id="the-key-design-split">The key design split</h3>
+<table>
+<thead>
+<tr>
+<th>Operation</th>
+<th>Who does it</th>
+<th>Constraint type</th>
+<th>Reason</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Read</strong> at session start</td>
+<td><strong>Harness</strong></td>
+<td>Hard</td>
+<td>It must always happen. If you left it to the model, the model could forget to read it.</td>
+</tr>
+<tr>
+<td><strong>Write</strong> during or after work</td>
+<td><strong>Model</strong></td>
+<td>Soft (prompt)</td>
+<td>The model is best placed to judge what is worth remembering.</td>
+</tr>
+</tbody>
+</table>
+<p>You normally avoid letting the model manage its own memory. Here you accept it, because deciding what matters is a judgement call that fixed rules handle badly. You will see the cost of that choice in the next step.</p>
+<h3 id="the-memory-module">The memory module</h3>
+<pre><code class="language-python">&quot;&quot;&quot;Cross-session memory: the AGENTS.md pattern.
+
+The harness reads AGENTS.md from the workspace at session start and
+injects its contents as a second system message. The agent uses its
+existing `write` tool to update the file as it learns.
+&quot;&quot;&quot;
+
+from harness.tools.filesystem import WORKSPACE
+
+
+# The single memory file for the workspace.
+AGENTS_MD_PATH = WORKSPACE / &quot;AGENTS.md&quot;
+
+
+# The template written when AGENTS.md doesn't yet exist. The section
+# headings and inline hints serve as guidance for the model — both
+# when reading (it knows what each section is for) and when writing
+# (it knows what kind of content belongs where).
+AGENTS_MD_TEMPLATE = &quot;&quot;&quot;\
+# Project Memory
+
+&gt; This file is the agent's durable memory across sessions. The harness
+&gt; loads it at the start of every session. Update it whenever you learn
+&gt; something worth remembering for future sessions.
+
+## Project context
+(What is this project? What does it do? Who is it for?)
+
+## Conventions
+(Code style, naming patterns, libraries used, tool preferences.)
+
+## Decisions
+(Choices that have been made and the reasoning behind them.)
+
+## Gotchas
+(Things to remember about this codebase that might trip up future
+sessions — quirks, non-obvious dependencies, common mistakes.)
+
+## Active tasks
+(What's currently being worked on. Clear entries when work completes.)
+&quot;&quot;&quot;
+
+
+def load_agents_md() -&gt; str:
+    &quot;&quot;&quot;Read AGENTS.md from the workspace, creating it from a template if missing.
+
+    Returns the file's full contents as a string, ready to be used as
+    the content of a system message.
+    &quot;&quot;&quot;
+    # Step 1: ensure the file exists. If not, write the template — this is
+    # the hard constraint that guarantees the agent never sees a missing-memory
+    # state. Parallel to git's auto-init in 3.3.
+    if not AGENTS_MD_PATH.exists():
+        AGENTS_MD_PATH.write_text(AGENTS_MD_TEMPLATE)
+
+    # Step 2: read and return the contents. The harness will wrap this in
+    # a system message before sending it to the model.
+    return AGENTS_MD_PATH.read_text()
+</code></pre>
+<p>How it works:
+- The file lives <strong>inside the workspace</strong>, so the existing file tools can edit it. No new write tool is needed.
+- The template's section headings and parenthetical hints guide the model both when reading (what each section is for) and when writing (what belongs where).
+- <code>load_agents_md()</code> creates the file from the template if it is missing. That is another hard constraint: the agent never faces a "no memory file" state.</p>
+<p>Export it from the package:</p>
+<pre><code class="language-python">&quot;&quot;&quot;Memory subpackage. Re-exports the public memory API so the rest of the
+harness can import without knowing the internal module layout.
+
+Future memory modules (retrieval, search, etc.) get added to this file
+as re-exports too.
+&quot;&quot;&quot;
+
+from harness.memory.agents_md import load_agents_md  # noqa: F401
+</code></pre>
+<h3 id="wire-it-into-the-loop">Wire it into the loop</h3>
+<pre><code class="language-python">def run():
+    &quot;&quot;&quot;Run the agent's conversation loop until the user quits.&quot;&quot;&quot;
+
+    # Load AGENTS.md and assemble the initial message list.       
+    # The first system message is the harness's prompt; the second is the
+    # project's accumulated memory.
+    agents_md = load_agents_md()
+
+    # The conversation history. This is the entire memory of the agent.
+    # Every turn, we append to it and send the whole thing to the model.
+    messages = [
+        {&quot;role&quot;: &quot;system&quot;, &quot;content&quot;: SYSTEM_PROMPT},
+        {&quot;role&quot;: &quot;system&quot;, &quot;content&quot;: agents_md}
+    ]
+</code></pre>
+<ul>
+<li>The harness prompt and the project memory become <strong>two separate system messages</strong>. The model sees them as one concatenated block, but keeping them apart makes them separate layers when you later inspect traces.</li>
+<li>The system prompt also gains a section telling the model where its memory lives and how to edit it (preserve headings, add to the relevant section, replace the hint text).</li>
+</ul>
+<pre><code class="language-python">The workspace contains an `AGENTS.md` file — your durable memory across    
+sessions. It is automatically loaded into your context at the start of
+every session. Update it (using the `write` tool) when you learn
+something worth remembering for future sessions. Good things to write:
+- Project context: what this codebase is, what it does, who uses it
+- Conventions you've observed: code style, libraries, naming patterns
+- Decisions that have been made and the reasoning behind them
+- Gotchas: quirks, non-obvious dependencies, things that have tripped
+  up earlier sessions
+- Active tasks: what's currently being worked on (clear when complete)
+
+When updating AGENTS.md, preserve the existing structure (the section
+headings). Add to the relevant section instead of replacing the whole
+file. If the section starts with a parenthetical hint like &quot;(What is
+this project?)&quot;, replace the hint with real content as you fill it in.
+&quot;&quot;&quot;
+</code></pre>
+<h3 id="what-you-should-see">What you should see</h3>
+<p>In the reference run, a first session told the agent about a small <code>todo</code> command-line tool that stores tasks in JSON and uses snake_case naming. After a restart, asking "what project are you working on?" returned the right answer without any reminder. The memory worked across sessions.</p>
+<p>It was not smooth, though, and the failures are instructive:
+1. The agent was asked to "update your memory file" and wrote to a <strong>new file with a made-up name</strong> instead of <code>AGENTS.md</code>. The prompt told it where memory lives, and it ignored that. This is the soft-constraint weakness.
+2. A request that needed two steps (read the file structure, then write into it) completed only the first, because of the one-round tool limit.
+3. Breaking the request into smaller single-purpose messages finally worked.</p>
+<hr />
+<h2 id="7-step-6-a-task-that-spans-two-sessions">7. Step 6: A task that spans two sessions</h2>
+<p>Now test the whole layer at once. Pick a task that forces the agent to save work, record memory and resume later.</p>
+<h3 id="the-task">The task</h3>
+<blockquote>
+<p>Help me write a one-page document about the history of git: its origins, the problem it was created to solve, and why it became dominant. Take research notes as you go in a <code>notes/</code> directory and produce the final summary as <code>git-history.md</code>.</p>
+</blockquote>
+<h3 id="why-this-task-is-a-good-test">Why this task is a good test</h3>
+<table>
+<thead>
+<tr>
+<th>Property</th>
+<th>What it exercises</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Open-ended</td>
+<td>The agent must decompose the work itself</td>
+</tr>
+<tr>
+<td>Natural intermediate artifacts</td>
+<td>Research notes give a real reason to write mid-task</td>
+</tr>
+<tr>
+<td>Natural pause point</td>
+<td>After the notes you can quit and resume, which is where <code>AGENTS.md</code> earns its place</td>
+</tr>
+<tr>
+<td>Needs no code execution or web search</td>
+<td>The model's own knowledge is enough, so you are testing the harness, not the model's facts</td>
+</tr>
+<tr>
+<td>Self-referential</td>
+<td>The agent commits progress on a task about git itself</td>
+</tr>
+</tbody>
+</table>
+<h3 id="what-to-verify">What to verify</h3>
+<ol>
+<li><strong>Saves intermediate work</strong>: notes appear as files that survive between turns.</li>
+<li><strong>Updates its memory</strong>: <code>AGENTS.md</code> records what is done and what remains.</li>
+<li><strong>Resumes correctly</strong>: a brand-new session, with nothing but what is on disk, picks up where the first stopped.</li>
+</ol>
+<h3 id="run-it-in-this-order">Run it in this order</h3>
+<ol>
+<li>Delete the workspace for a clean start, then launch the agent.</li>
+<li>Ask for an outline of the areas to cover. Approve it.</li>
+<li>Ask for research notes on one area, then on the next, one message at a time.</li>
+<li>Ask it to update <code>AGENTS.md</code> with what is done <strong>and</strong> what is still to do.</li>
+<li>Ask it to commit, then show the log, then quit.</li>
+<li>Relaunch. Ask: "where did we leave off?" This is the crucial check.</li>
+<li>Continue with the remaining notes, then ask for <code>git-history.md</code> synthesised from the notes.</li>
+<li>Ask it to clear the active tasks in <code>AGENTS.md</code> since the work is done.</li>
+</ol>
+<h3 id="what-the-reference-run-showed">What the reference run showed</h3>
+<ul>
+<li><strong>Session 2 resumed coherently.</strong> The answer came from <code>AGENTS.md</code>, which the harness loaded automatically. This is why reading memory must be the harness's job: you do not want it to be the part that fails.</li>
+<li><strong>The memory write was incomplete the first time.</strong> The agent recorded finished areas but left out the areas still to cover. A follow-up message fixed it. The lesson is that the contents of soft-written memory need checking.</li>
+<li><strong>Synthesis worked in one go</strong> even though it needed a read followed by a write, so the one-round limit is not always fatal. It depends on how the model chooses to batch its calls.</li>
+<li><strong>Clearing the active tasks needed a second attempt.</strong> The first message produced no change.</li>
+</ul>
+<hr />
+<h2 id="8-what-still-breaks-and-why">8. What still breaks, and why</h2>
+<table>
+<thead>
+<tr>
+<th>Symptom</th>
+<th>Real cause</th>
+<th>Fix arrives with</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>A two-step request does only step one</td>
+<td>The loop allows one round of tool calls</td>
+<td>The ReAct loop in the code-execution section</td>
+</tr>
+<tr>
+<td>Reply is empty or "(no text response — used tools only)"</td>
+<td>The model used its one round on tools and had nothing left to say</td>
+<td>The ReAct loop (the placeholder text is only a stopgap)</td>
+</tr>
+<tr>
+<td>Memory written to the wrong file</td>
+<td>Soft constraint ignored</td>
+<td>Stronger memory design in the memory section</td>
+</tr>
+<tr>
+<td>Memory missing the "still to do" part</td>
+<td>Soft constraint, incomplete judgement</td>
+<td>The same</td>
+</tr>
+</tbody>
+</table>
+<h3 id="the-stopgap-in-the-loop">The stopgap in the loop</h3>
+<p>The final lines of the loop replace an empty reply with a readable placeholder. It keeps the conversation flowing, but it hides a symptom rather than curing it. Treat it as a flag that the loop needs to become iterative.</p>
+<h3 id="practical-advice-while-the-limit-exists">Practical advice while the limit exists</h3>
+<p>If a turn fails, split the request into small steps, work out which part did not happen, and ask for it separately.</p>
+<hr />
+<h2 id="9-final-code-state">9. Final code state</h2>
+<pre><code class="language-text">agent-harness/
+├── .env.example
+├── .gitignore               # includes workspace/
+├── README.md
+├── requirements.txt
+├── workspace/               # created at run time; has its own .git and AGENTS.md
+└── harness/
+    ├── __init__.py
+    ├── agent.py             # loop + system prompt + loads AGENTS.md
+    ├── memory/
+    │   ├── __init__.py      # re-exports load_agents_md
+    │   └── agents_md.py     # template + loader
+    └── tools/
+        ├── __init__.py      # imports tool modules for their side effects
+        ├── registry.py      # Tool, ToolRegistry, @tool
+        ├── filesystem.py    # read, write, list, mkdir, delete (fenced)
+        └── git.py           # six git tools + auto-init
+</code></pre>
+<p>The multi-session task needs no code changes. It is a test of what you already built.</p>
+<hr />
+<h2 id="10-design-decisions-and-trade-offs">10. Design decisions and trade-offs</h2>
+<table>
+<thead>
+<tr>
+<th>Decision</th>
+<th>Why</th>
+<th>Trade-off</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Tools described by decorator and docstring</td>
+<td>One source of truth, no hand-written schemas</td>
+<td>Docstrings are now prompts and must be written carefully</td>
+</tr>
+<tr>
+<td>Catch all tool exceptions and return text</td>
+<td>The loop never crashes and the model can self-correct</td>
+<td>Real bugs can look like model mistakes unless you log them</td>
+</tr>
+<tr>
+<td>Path fence in code, not in the prompt</td>
+<td>Holds even if the model misbehaves</td>
+<td>Only protects the file tools; nothing yet protects other routes to the disk (see Section 11)</td>
+</tr>
+<tr>
+<td><code>delete</code> refuses directories</td>
+<td>Limits blast radius on the real disk</td>
+<td>Cannot clean up folders until sandboxing arrives</td>
+</tr>
+<tr>
+<td>Git via the binary</td>
+<td>No dependency; matches developer habits</td>
+<td>Relies on git being installed; output parsing is the model's job</td>
+</tr>
+<tr>
+<td>No merge, rebase, stash or remote tools</td>
+<td>They need human judgement or networking</td>
+<td>Agent cannot integrate branches itself</td>
+</tr>
+<tr>
+<td>Auto-init git and <code>AGENTS.md</code></td>
+<td>Removes "the model forgot" failures</td>
+<td>Creates files in the workspace as an import-time side effect</td>
+</tr>
+<tr>
+<td>Read memory in the harness, write it via the model</td>
+<td>Guaranteed load, flexible judgement</td>
+<td>Memory quality depends on soft instructions</td>
+</tr>
+<tr>
+<td>Two system messages</td>
+<td>Layers stay separate in later traces</td>
+<td>Providers concatenate them, so there is no behavioural isolation</td>
+</tr>
+<tr>
+<td>One tool round per message</td>
+<td>Smallest thing that works</td>
+<td>Multi-step work fails until the loop becomes iterative</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="11-hardening-ideas-analysis-beyond-the-reference-code">11. Hardening ideas (analysis beyond the reference code)</h2>
+<blockquote>
+<p>These points are <strong>my own review</strong> of the reference code, offered as exercises. The reference implementation does not do any of them, and I have not tested them against a live model.</p>
+</blockquote>
+<ol>
+<li><strong>Git hooks as an execution path.</strong> The file tools can write anywhere inside the workspace, and the workspace contains <code>.git/</code>. A file written to <code>.git/hooks/pre-commit</code> could run when <code>git_commit</code> executes. Consider blocking writes under <code>.git/</code> in <code>_resolve_path</code>, or setting <code>core.hooksPath</code> to an empty directory.</li>
+<li><strong>Option-like arguments.</strong> <code>git_checkout(ref)</code> passes the model's string straight to git. A value that starts with <code>-</code> would be read as an option. Rejecting leading dashes or adding <code>--</code> where git supports it narrows this.</li>
+<li><strong>Second model call settings.</strong> In the loop, the first call passes the backend-specific extra settings but the post-tool call does not. For a backend that needs those settings (for example to disable its reasoning mode), the two calls could behave differently. Check how your provider handles this.</li>
+<li><strong>Symlinks.</strong> <code>resolve()</code> follows symlinks, which is the safe behaviour for the fence, but only if nothing inside the workspace can create a link that points out. Today no tool creates links. Decide what happens when one does.</li>
+<li><strong>Large reads.</strong> <code>read</code> returns the whole file. A big file floods the context. This is the exact problem the offloading technique in the context-management section solves.</li>
+</ol>
+<hr />
+<h2 id="12-exercises">12. Exercises</h2>
+<ol>
+<li><strong>Fence audit.</strong> Write five paths that should be refused and five that should pass, including <code>..</code> tricks, an absolute path and a path that resolves back inside. Predict each result, then test in a small script that imports only <code>_resolve_path</code>.</li>
+<li><strong>Break the registry.</strong> Register a tool whose function raises. Confirm the loop survives and the model sees the error text. Then register two tools with the same name and observe which wins.</li>
+<li><strong>Docstring experiment.</strong> Change <code>git_branch</code>'s docstring to omit the "does not switch" sentence. Ask the agent to "make a branch and work on it". Describe what changes.</li>
+<li><strong>Rollback drill.</strong> Create three commits, roll back to the first, check the file contents, then return to <code>main</code>. Explain why the later commits were not lost.</li>
+<li><strong>Detached HEAD.</strong> Roll back to an old commit, make a new commit, then switch to <code>main</code>. How would the agent recover that work? (Hint: look at <code>git_log</code>'s limits and at branches.)</li>
+<li><strong>Memory write audit.</strong> Run a session, ask the agent to update memory, then diff <code>AGENTS.md</code>. List what was missing. Rewrite the prompt section to fix one gap and re-run.</li>
+<li><strong>Move the write to the harness.</strong> Design a hard-constraint version of memory writing (for example, the harness asks the model for a summary at exit and appends it). What do you gain and lose compared with the soft version?</li>
+<li><strong>One-round limit.</strong> Craft a request that needs three tool calls in sequence. Show that it fails, then explain what the loop would need in order to succeed. Do not fix it yet.</li>
+<li><strong>Pick one hardening idea</strong> from Section 11, implement it in a few lines, and write a test that fails before and passes after.</li>
+</ol>
+<hr />
+<h2 id="13-revision-cards">13. Revision cards</h2>
+<p><strong>Q:</strong> Why is the file system the first capability a harness needs?
+<strong>A:</strong> A shell needs a place for output, a sandbox is a file system with walls, long runs need somewhere to write things down, and multiple agents need a shared place.</p>
+<p><strong>Q:</strong> Name the three jobs of the file system layer.
+<strong>A:</strong> Workspace, offloading, collaboration surface.</p>
+<p><strong>Q:</strong> What does <code>@tool</code> read to build a tool?
+<strong>A:</strong> The function name, its docstring (the description) and its type hints (turned into a JSON schema by pydantic).</p>
+<p><strong>Q:</strong> What happens when a tool raises an exception?
+<strong>A:</strong> <code>dispatch</code> catches it and returns an error string, which the model reads. The loop does not crash.</p>
+<p><strong>Q:</strong> Why canonicalise a path before checking it?
+<strong>A:</strong> To collapse <code>..</code> and follow symlinks. Otherwise <code>../../etc/passwd</code> can slip past a prefix check.</p>
+<p><strong>Q:</strong> Soft versus hard constraint, with an example of each from this section.
+<strong>A:</strong> Soft: the prompt asking the model to commit often. Hard: <code>_resolve_path</code> refusing paths outside the workspace.</p>
+<p><strong>Q:</strong> Why is git a primitive and not a prompt suggestion?
+<strong>A:</strong> Recoverability changes what the agent dares to try. A suggestion can be ignored; a built-in tool and auto-initialised repo cannot.</p>
+<p><strong>Q:</strong> Which git operations were left out, and why?
+<strong>A:</strong> Remote operations (no network yet), and merge, stash and rebase (they need human interaction).</p>
+<p><strong>Q:</strong> Why use the git binary instead of a Python git library?
+<strong>A:</strong> It matches terminal use, adds no dependency, and models know raw git output well.</p>
+<p><strong>Q:</strong> Name four ways <code>_run_git</code> keeps git safe and predictable.
+<strong>A:</strong> Pinned working directory, argument list with no shell, a 10-second timeout, and returning non-zero exits as text instead of raising.</p>
+<p><strong>Q:</strong> Does <code>git_branch(name)</code> switch to the new branch?
+<strong>A:</strong> No. It only creates it; call <code>git_checkout</code> afterwards.</p>
+<p><strong>Q:</strong> Who reads <code>AGENTS.md</code> and who writes it, and why?
+<strong>A:</strong> The harness reads it (it must be guaranteed); the model writes it (it judges what is worth remembering).</p>
+<p><strong>Q:</strong> Why are there two system messages?
+<strong>A:</strong> To keep the harness prompt and project memory as separate layers that are easy to tell apart in later traces. The model still sees them as one block.</p>
+<p><strong>Q:</strong> What is the single-round tool limit?
+<strong>A:</strong> After one batch of tool calls, the loop makes one more model call and stops, so sequential multi-step tool use fails.</p>
+<p><strong>Q:</strong> What did the two-session task prove?
+<strong>A:</strong> Notes persist as files, memory persists in <code>AGENTS.md</code>, and a fresh session can resume from disk alone, while also exposing soft-constraint and loop limits.</p><div class="widget" id="w4"><h3>Interactive lab: the two guarantees of the file system layer</h3>
+<p>Switch tabs. The first lab mimics the path guard; the second mimics git's commit, branch and rollback behaviour.</p>
+<div><button id="t1" class="on">Path guard</button><button id="t2">Git timeline</button></div>
+<div id="p1" style="margin-top:10px">
+<p>Workspace root: <code>/app/workspace</code>. Type a path the agent might send, or pick one.</p>
+<input id="pin" value="notes/research.md" style="width:70%;padding:7px;border-radius:8px;border:1px solid var(--bd);background:var(--bg);color:var(--fg)">
+<div id="pre"></div>
+<pre id="pout" style="margin-top:10px;white-space:pre-wrap"></pre></div>
+<div id="p2" style="margin-top:10px;display:none">
+<div><button id="gc">Edit a file + git_commit</button><button id="gb">git_branch "experiment"</button><button id="gx">git_checkout "experiment"</button><button id="gm">git_checkout "main"</button><button id="gr">git_checkout first commit</button><button id="gz">Reset</button></div>
+<pre id="gout" style="margin-top:10px;white-space:pre-wrap"></pre><p id="gmsg"></p></div></div>
+<script>
+(function(){
+const WS="/app/workspace";
+function norm(p){const parts=[];for(const s of p.split('/')){if(s===''||s==='.')continue;if(s==='..'){parts.pop()}else parts.push(s)}return '/'+parts.join('/')}
+function resolve(p){const full=p.startsWith('/')?p:WS+'/'+p;return norm(full)}
+function checkP(){const v=document.getElementById('pin').value;const r=resolve(v);const ok=(r===WS||r.startsWith(WS+'/'));
+document.getElementById('pout').textContent='input     : '+JSON.stringify(v)+'\nresolved  : '+r+'\ninside WS : '+ok+'\nresult    : '+(ok?'allowed, the tool runs':'ValueError: path escapes workspace (returned to the model as an error string)');
+document.getElementById('pout').style.borderLeft='4px solid '+(ok?'#16a34a':'#dc2626')}
+const pre=document.getElementById('pre');
+['notes/research.md','../../etc/passwd','/etc/passwd','notes/../AGENTS.md','notes/../../secret.txt','..'].forEach(x=>{const b=document.createElement('button');b.textContent=x;b.onclick=()=>{document.getElementById('pin').value=x;checkP()};pre.appendChild(b)});
+document.getElementById('pin').oninput=checkP;checkP();
+let S;
+function init(){S={commits:[{id:'a1',msg:'initial',p:null}],br:{main:'a1'},head:{t:'b',r:'main'},n:1}}
+function cur(){return S.head.t==='b'?S.br[S.head.r]:S.head.r}
+function draw(){let o='';for(const c of S.commits){const tags=Object.keys(S.br).filter(k=>S.br[k]===c.id).map(k=>'['+k+']').join(' ');const h=cur()===c.id?'  <- HEAD'+(S.head.t==='d'?' (detached)':''):'';o+=c.id+'  '+c.msg+'  '+tags+h+'\n'}
+document.getElementById('gout').textContent=o+'\nHEAD: '+(S.head.t==='b'?'on branch '+S.head.r:'detached at '+S.head.r)}
+function msg(m){document.getElementById('gmsg').textContent=m;draw()}
+document.getElementById('gc').onclick=()=>{S.n++;const id='c'+S.n;S.commits.push({id,msg:'edit #'+S.n,p:cur()});if(S.head.t==='b'){S.br[S.head.r]=id;msg('Committed on '+S.head.r+'.')}else{S.head.r=id;msg('Committed while detached: no branch points here, so this work is easy to lose.')}};
+document.getElementById('gb').onclick=()=>{if(S.br.experiment){msg('error: branch already exists');return}S.br.experiment=cur();msg('Branch created at the current commit. You are NOT switched to it: git_branch only creates.')};
+document.getElementById('gx').onclick=()=>{if(!S.br.experiment){msg('error: no such branch. Call git_branch first.');return}S.head={t:'b',r:'experiment'};msg('Switched to experiment.')};
+document.getElementById('gm').onclick=()=>{S.head={t:'b',r:'main'};msg('Switched to main.')};
+document.getElementById('gr').onclick=()=>{S.head={t:'d',r:'a1'};msg('Rolled back: detached HEAD at the first commit. The files now match that state; later commits still exist on their branches.')};
+document.getElementById('gz').onclick=()=>{init();msg('Reset.')};
+function tab(n){document.getElementById('p1').style.display=n==1?'block':'none';document.getElementById('p2').style.display=n==2?'block':'none';document.getElementById('t1').className=n==1?'on':'';document.getElementById('t2').className=n==2?'on':''}
+document.getElementById('t1').onclick=()=>tab(1);document.getElementById('t2').onclick=()=>tab(2);
+init();draw();
+})();
+</script>
+</main>
+<script type="module">import m from "https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.esm.min.mjs";m.initialize({startOnLoad:false,theme:matchMedia('(prefers-color-scheme: dark)').matches?'dark':'default'});await m.run({querySelector:'.mermaid'});</script>
+</body></html>

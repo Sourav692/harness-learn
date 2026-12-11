@@ -1,0 +1,164 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Section 1: Welcome and Roadmap</title>
+<style>
+:root{--bg:#fafaf7;--fg:#1f2328;--mut:#59636e;--acc:#c2410c;--card:#fff;--bd:#e5e2d9}
+@media(prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e6e6e6;--mut:#9aa4af;--acc:#fb923c;--card:#1e2126;--bd:#2f343b}}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.65 system-ui,-apple-system,Segoe UI,sans-serif}
+main{max-width:860px;margin:0 auto;padding:40px 22px 80px}
+h1{font-size:2rem;border-bottom:3px solid var(--acc);padding-bottom:.4rem}h2{margin-top:2.4rem;border-bottom:1px solid var(--bd);padding-bottom:.3rem}h3{color:var(--acc)}
+table{border-collapse:collapse;width:100%;margin:1rem 0;font-size:.93rem}th,td{border:1px solid var(--bd);padding:8px 10px;text-align:left;vertical-align:top}th{background:var(--card)}
+blockquote{border-left:4px solid var(--acc);margin:1rem 0;padding:.2rem 1rem;background:var(--card);color:var(--mut)}
+code{background:var(--card);padding:1px 5px;border-radius:4px;border:1px solid var(--bd)}pre{background:var(--card);padding:14px;border-radius:8px;overflow:auto;border:1px solid var(--bd)}
+.mermaid{background:var(--card);text-align:center}
+.widget{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:16px;margin:1.5rem 0}
+.widget button{margin:3px;padding:7px 12px;border-radius:8px;border:1px solid var(--bd);background:var(--bg);color:var(--fg);cursor:pointer;font:inherit}
+.widget button.on{background:var(--acc);color:#fff;border-color:var(--acc)}
+</style></head><body><main><h1 id="section-1-welcome-and-roadmap">Section 1: Welcome and Roadmap</h1>
+<p>Most people building AI agents are overwhelmed. New acronyms (MCP, A2A, context engineering) and new frameworks (LangChain, CrewAI, LangGraph, Mastra) appear every few days, and it is hard to tell how the pieces relate. This series removes the guesswork. You will build one complete <strong>agent harness</strong> from scratch, layer by layer, and watch an ordinary model grow into something that behaves like Claude Code.</p>
+<p>You learn by <em>systems thinking</em>: understand the parts, understand the connections, then apply proven patterns.</p>
+<h2 id="what-you-will-build">What you will build</h2>
+<p>Starting from a bare chat loop, you will add, one layer at a time:</p>
+<table>
+<thead>
+<tr>
+<th>Layer</th>
+<th>What it adds</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Conversation loop</td>
+<td>Stateful multi-turn chat and a system prompt</td>
+</tr>
+<tr>
+<td>File system</td>
+<td>Read, write, list and delete tools, git versioning, <code>AGENTS.md</code> memory</td>
+</tr>
+<tr>
+<td>Code execution</td>
+<td>A <code>bash</code> meta-tool, a ReAct loop, allow and deny lists</td>
+</tr>
+<tr>
+<td>Sandbox</td>
+<td>Docker-isolated execution with configurable runtimes</td>
+</tr>
+<tr>
+<td>Memory and search</td>
+<td>Formal long-term memory, web search, vector-indexed recall</td>
+</tr>
+<tr>
+<td>Context management</td>
+<td>Compaction and tool-call offloading to defeat context rot</td>
+</tr>
+<tr>
+<td>Long-horizon execution</td>
+<td>Planning, the Ralph loop, parallel subagents</td>
+</tr>
+<tr>
+<td>Observability</td>
+<td>LangSmith tracing, failure analysis, an optimization loop</td>
+</tr>
+</tbody>
+</table>
+<h2 id="the-ten-sections-at-a-glance">The ten sections at a glance</h2>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Section</th>
+<th>Focus</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>Welcome and Roadmap</td>
+<td>Orientation (this page)</td>
+</tr>
+<tr>
+<td>2</td>
+<td>The Agent Harness, All the Parts</td>
+<td>The six components and why they exist</td>
+</tr>
+<tr>
+<td>3</td>
+<td>Designing the Harness Conversation Loop</td>
+<td>Project setup, bare loop, system prompt</td>
+</tr>
+<tr>
+<td>4</td>
+<td>The File System Layer</td>
+<td>File tools, git, <code>AGENTS.md</code></td>
+</tr>
+<tr>
+<td>5</td>
+<td>The Code Execution Layer</td>
+<td>Bash tool, ReAct, code safety</td>
+</tr>
+<tr>
+<td>6</td>
+<td>The Sandbox Layer</td>
+<td>Docker execution</td>
+</tr>
+<tr>
+<td>7</td>
+<td>The Memory and Search Layer</td>
+<td>Long-term memory, web search, RAG</td>
+</tr>
+<tr>
+<td>8</td>
+<td>The Context Management Layer</td>
+<td>Context rot, compaction, offloading</td>
+</tr>
+<tr>
+<td>9</td>
+<td>The Long-Horizon Execution Layer</td>
+<td>Planning, Ralph loop, subagents</td>
+</tr>
+<tr>
+<td>10</td>
+<td>Observability, Evaluation and Optimization</td>
+<td>Tracing, traces, optimization</td>
+</tr>
+</tbody>
+</table>
+<h2 id="prerequisites">Prerequisites</h2>
+<ul>
+<li><strong>Python:</strong> comfortable with functions, file handling and modules</li>
+<li><strong>LLM basics:</strong> you have called a chat API and know what a prompt is</li>
+<li><strong>Command line:</strong> comfortable with a shell; <strong>Docker</strong> installed from Section 6 onward</li>
+<li>An API key for a chat model provider (OpenAI by default; Section 3 shows a drop-in alternative)</li>
+</ul>
+<h2 id="the-reference-repository">The reference repository</h2>
+<p>A public reference implementation accompanies the series: <code>https://github.com/coderonfleek/harness-course-build</code></p>
+<ul>
+<li>Every lesson that changes code has its <strong>own branch</strong>, a snapshot of the project at that point. You can jump to any step, copy a file, or compare two branches.</li>
+<li>Branch names start with a two-digit <strong>chapter index that is one lower than the section number</strong>. For example <code>02-02-conversation-loop</code> belongs to Section 3 (the "02" chapter), and <code>03-02-filesystem-abstraction</code> belongs to Section 4.</li>
+<li>The code is deliberately comment-heavy so it reads like a worked example. You may strip comments in your own project.</li>
+</ul>
+<h3 id="how-this-tutorial-treats-code">How this tutorial treats code</h3>
+<ul>
+<li>Where a section shows code that exists in the reference repository, it is reproduced from the matching branch.</li>
+<li>Where a section shows code written to explain an idea (for example a variation or an experiment), it is labelled <strong>teaching example</strong>.</li>
+</ul>
+<h2 id="how-to-study-each-section">How to study each section</h2>
+<ol>
+<li>Read the explanation and the design reasoning first.</li>
+<li>Type or copy the code, then run it and compare your output.</li>
+<li>Do the exercises before you open the next section.</li>
+<li>Use the revision cards for spaced review.</li>
+</ol>
+<h2 id="exercises">Exercises</h2>
+<ol>
+<li>Without looking ahead, list the layers you think an agent needs before it can fix a bug in a repository. Compare your list with the table above after Section 2.</li>
+<li>Clone the reference repository, list its branches, and map three branch names to the layers in the table.</li>
+<li>Decide which model provider you will use and confirm you can make one successful API call.</li>
+</ol>
+<h2 id="revision-cards">Revision cards</h2>
+<p><strong>Q:</strong> What is the central idea of the series?
+<strong>A:</strong> An agent is a stateless model plus a harness; you build the harness layer by layer.</p>
+<p><strong>Q:</strong> How do reference-repo branch numbers map to section numbers?
+<strong>A:</strong> The two-digit prefix is the section number minus one.</p>
+<p><strong>Q:</strong> Why build from scratch instead of using a framework first?
+<strong>A:</strong> To understand how the parts connect, so you can judge any framework.</p></main>
+<script type="module">import m from "https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.esm.min.mjs";m.initialize({startOnLoad:false,theme:matchMedia('(prefers-color-scheme: dark)').matches?'dark':'default'});await m.run({querySelector:'.mermaid'});</script>
+</body></html>

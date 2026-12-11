@@ -1,0 +1,466 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Section 2: The Agent Harness, All the Parts</title>
+<style>
+:root{--bg:#fafaf7;--fg:#1f2328;--mut:#59636e;--acc:#c2410c;--card:#fff;--bd:#e5e2d9}
+@media(prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e6e6e6;--mut:#9aa4af;--acc:#fb923c;--card:#1e2126;--bd:#2f343b}}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.65 system-ui,-apple-system,Segoe UI,sans-serif}
+main{max-width:860px;margin:0 auto;padding:40px 22px 80px}
+h1{font-size:2rem;border-bottom:3px solid var(--acc);padding-bottom:.4rem}h2{margin-top:2.4rem;border-bottom:1px solid var(--bd);padding-bottom:.3rem}h3{color:var(--acc)}
+table{border-collapse:collapse;width:100%;margin:1rem 0;font-size:.93rem}th,td{border:1px solid var(--bd);padding:8px 10px;text-align:left;vertical-align:top}th{background:var(--card)}
+blockquote{border-left:4px solid var(--acc);margin:1rem 0;padding:.2rem 1rem;background:var(--card);color:var(--mut)}
+code{background:var(--card);padding:1px 5px;border-radius:4px;border:1px solid var(--bd)}pre{background:var(--card);padding:14px;border-radius:8px;overflow:auto;border:1px solid var(--bd)}
+.mermaid{background:var(--card);text-align:center}
+.widget{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:16px;margin:1.5rem 0}
+.widget button{margin:3px;padding:7px 12px;border-radius:8px;border:1px solid var(--bd);background:var(--bg);color:var(--fg);cursor:pointer;font:inherit}
+.widget button.on{background:var(--acc);color:#fff;border-color:var(--acc)}
+</style></head><body><main><h1 id="section-2-the-agent-harness-all-the-parts">Section 2: The Agent Harness, All the Parts</h1>
+<p>A language model is not an agent. An agent is a model plus a surrounding system that lets it act, remember, stay safe and be measured. That surrounding system is the <strong>harness</strong>. This section gives you a complete mental model of it: why it must exist, what its six parts are, and how they fit together.</p>
+<p>By the end you will be able to:
+- explain why a raw model cannot act, remember or verify anything on its own
+- name the five gaps a harness exists to close
+- describe each of the six components and what "good design" means for each
+- trace one full turn of an agent through all six components
+- read any real agent product (Claude Code, Cursor, Codex) as a set of these components</p>
+<h2 id="contents">Contents</h2>
+<ol>
+<li><a href="#1-the-raw-model-problem">The raw model problem</a></li>
+<li><a href="#2-coding-walkthrough-watching-the-gaps-appear">Coding walkthrough: watching the gaps appear</a></li>
+<li><a href="#3-what-a-harness-is">What a harness is</a></li>
+<li><a href="#4-the-six-components">The six components</a></li>
+<li><a href="#5-how-the-parts-connect">How the parts connect</a></li>
+<li><a href="#6-real-harnesses-decomposed">Real harnesses, decomposed</a></li>
+<li><a href="#7-design-checklist">Design checklist</a></li>
+<li><a href="#8-exercises">Exercises</a></li>
+<li><a href="#9-revision-cards">Revision cards</a></li>
+</ol>
+<hr />
+<h2 id="1-the-raw-model-problem">1. The raw model problem</h2>
+<h3 id="what-a-model-really-does">What a model really does</h3>
+<ul>
+<li>A large language model is a <strong>text transformer</strong>. It receives a sequence of tokens and produces a probability distribution over the next token, repeating until a full response exists.</li>
+<li>It creates no side effects, keeps no memory between calls, and sees nothing outside the prompt.</li>
+<li>Its intelligence is real, but its surface area is exactly <strong>tokens in, tokens out</strong>.</li>
+</ul>
+<h3 id="the-mental-model-to-unlearn">The mental model to unlearn</h3>
+<p>Many developers treat an LLM like a library function: call it, and it <em>does</em> something. It does not. A model only <strong>describes</strong> doing things.</p>
+<p>Tool calling makes this concrete. When a model "calls a function", it returns a structured description: which function, with which arguments. Your code runs it. The model never touches the function.</p>
+<h3 id="the-five-gaps">The five gaps</h3>
+<p>An agent must act in the real world. The distance between "describes" and "does" shows up as five gaps:</p>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Gap</th>
+<th>What goes wrong</th>
+<th>What closes it</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td><strong>No execution</strong></td>
+<td>Cannot read a file, run a script, query a database or make an HTTP request</td>
+<td>Tools</td>
+</tr>
+<tr>
+<td>2</td>
+<td><strong>No durable state</strong></td>
+<td>Every API call is stateless; "conversation memory" is just earlier messages replayed, and it vanishes when the context fills or the session ends</td>
+<td>Memory</td>
+</tr>
+<tr>
+<td>3</td>
+<td><strong>No fresh knowledge</strong></td>
+<td>Frozen at the training cutoff; anything newer must be placed in the prompt (in-context learning)</td>
+<td>Context and retrieval</td>
+</tr>
+<tr>
+<td>4</td>
+<td><strong>No verification</strong></td>
+<td>Can claim code works but cannot run it; having another model grade it stacks one unreliable layer on another</td>
+<td>Execution plus checks</td>
+</tr>
+<tr>
+<td>5</td>
+<td><strong>No environment</strong></td>
+<td>No OS, no packages, no browser; it is a function evaluated on a GPU</td>
+<td>Environment</td>
+</tr>
+</tbody>
+</table>
+<blockquote>
+<p><strong>Remember:</strong> execution, state, fresh knowledge, verification and environment are all <em>harness</em> responsibilities, never model responsibilities.</p>
+</blockquote>
+<hr />
+<h2 id="2-coding-walkthrough-watching-the-gaps-appear">2. Coding walkthrough: watching the gaps appear</h2>
+<p>You can see the gaps yourself with fewer than twenty lines of Python.</p>
+<h3 id="setup">Setup</h3>
+<pre><code class="language-bash">python -m venv .venv &amp;&amp; source .venv/bin/activate
+pip install openai
+export OPENAI_API_KEY=&quot;your-key-here&quot;
+</code></pre>
+<p>Create a folder with an <code>article.txt</code> (any text works; a short article about the printing press is a fine example) and a <code>demo.py</code>.</p>
+<h3 id="the-script">The script</h3>
+<pre><code class="language-python">from openai import OpenAI
+
+client = OpenAI()
+
+response = client.chat.completions.create(
+    model=&quot;gpt-4o-mini&quot;,
+    messages=[
+        {
+            &quot;role&quot;: &quot;user&quot;,
+            &quot;content&quot;: (
+                &quot;Read the file article.txt in this directory, &quot;
+                &quot;summarize it in 3 bullets, and save the summary &quot;
+                &quot;to summary.md.&quot;
+            ),
+        }
+    ],
+)
+
+print(response.choices[0].message.content)
+</code></pre>
+<h3 id="line-by-line">Line by line</h3>
+<table>
+<thead>
+<tr>
+<th>Lines</th>
+<th>What happens</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>client = OpenAI()</code></td>
+<td>Creates an API client; it reads <code>OPENAI_API_KEY</code> from the environment</td>
+</tr>
+<tr>
+<td><code>client.chat.completions.create(...)</code></td>
+<td>One stateless call to the model</td>
+</tr>
+<tr>
+<td><code>messages=[{"role": "user", ...}]</code></td>
+<td>The <em>entire</em> input. There is no history, because there is no loop yet</td>
+</tr>
+<tr>
+<td>prompt text</td>
+<td>Asks for three actions: <strong>read</strong> a file, <strong>summarize</strong> it, <strong>write</strong> a file</td>
+</tr>
+<tr>
+<td><code>print(response.choices[0].message.content)</code></td>
+<td>Prints the model's text, the only output channel it has</td>
+</tr>
+</tbody>
+</table>
+<h3 id="run-it">Run it</h3>
+<pre><code class="language-bash">python demo.py
+</code></pre>
+<h3 id="what-you-will-see">What you will see</h3>
+<p>The model replies that it cannot read files or touch your file system, and asks you to paste the article text. Then check the folder: <strong>no <code>summary.md</code> exists.</strong> Nothing happened in the real world.</p>
+<p>Of the three requested actions, only one is something a text transformer can do:</p>
+<table>
+<thead>
+<tr>
+<th>Action</th>
+<th>Can the model do it?</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Read <code>article.txt</code></td>
+<td>No (execution + environment gap)</td>
+</tr>
+<tr>
+<td>Summarize text</td>
+<td>Yes</td>
+</tr>
+<tr>
+<td>Write <code>summary.md</code></td>
+<td>No (execution + environment gap)</td>
+</tr>
+</tbody>
+</table>
+<h3 id="experiment-2-statelessness">Experiment 2: statelessness</h3>
+<p>Replace the prompt with a follow-up question and run the script again:</p>
+<pre><code class="language-python">&quot;content&quot;: (
+    &quot;But can you at least tell me the name of the file &quot;
+    &quot;I asked you to summarize?&quot;
+),
+</code></pre>
+<p>The model answers that it cannot remember previous interactions. Each call began from nothing, which is the <strong>no durable state</strong> gap, observed directly.</p>
+<h3 id="lessons-from-the-demo">Lessons from the demo</h3>
+<ul>
+<li>The model was honest here, but models can also <em>claim</em> they performed an action they never took. Always verify side effects in the environment, not in the model's words.</li>
+<li>Every fix in the rest of this series is a piece of code wrapped around this one API call.</li>
+</ul>
+<hr />
+<h2 id="3-what-a-harness-is">3. What a harness is</h2>
+<p>A <strong>harness</strong> is everything wrapped around a model that lets it act, remember, learn, verify its output and persist state. In one sentence: <em>the engineered system around a language model that turns its single text output channel into action, persistence and measurable behavior.</em></p>
+<p>The word comes from the safety harness a climber wears: a support system that lets someone do a risky job safely.</p>
+<p>The definition has three verbs:</p>
+<table>
+<thead>
+<tr>
+<th>Verb</th>
+<th>Provided by</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Action</strong></td>
+<td>An environment to act in (files, shell, sandbox, web, databases) plus tools that execute inside it</td>
+</tr>
+<tr>
+<td><strong>Persistence</strong></td>
+<td>Short-term memory (within a session) and long-term memory (across sessions)</td>
+</tr>
+<tr>
+<td><strong>Measurable behavior</strong></td>
+<td>Logs, traces and evaluations so engineers can debug and improve the system</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="4-the-six-components">4. The six components</h2>
+<p>Every serious agent product has all six. If an agent misbehaves in production, one of these designs is usually the cause.</p>
+<h3 id="41-the-loop-the-orchestrator">4.1 The loop: the orchestrator</h3>
+<p>A single model call cannot do multi-step work, so you wrap a <strong>loop</strong> around it.</p>
+<p><strong>Basic cycle</strong>
+1. Send the prompt plus conversation history to the model.
+2. Append the response to the history.
+3. If the response contains a tool call, execute the tool and append its result.
+4. Check the termination condition. If not met, go again.</p>
+<p><strong>Good design</strong>
+- <strong>Termination conditions.</strong> Use one or more of: a "done" marker the model emits, a stop sequence or <code>finish_reason</code>, a <strong>step budget</strong> (maximum iterations), and an <strong>error threshold</strong>.
+- <strong>Sensible error handling.</strong> A failing tool must not crash the loop. Catch the error and return it to the model as an observation so the model can react.
+- <strong>A shape.</strong> The loop's architecture sets what the agent can do: ReAct (reason, act, observe), plan-and-act, multi-agent orchestrator-worker, or deep recursion such as the Ralph loop.</p>
+<h3 id="42-tools-the-action-takers">4.2 Tools: the action takers</h3>
+<p>Tools are functions the harness exposes. The model emits a structured call (name plus arguments), the harness executes it, and the loop returns the result.</p>
+<p><strong>Good design</strong>
+- <strong>Small, well-named, composable.</strong> A <code>bash</code> tool plus <code>read_file</code> and <code>write_file</code> can do more than fifteen specialised tools.
+- <strong>Clear, structured output</strong>, including errors, so the model can tell success from failure.
+- <strong>Right-sized.</strong>
+  - <em>Too granular:</em> <code>get_name</code>, <code>get_extension</code>, <code>join_name</code>, <code>read_content</code> just to read one file.
+  - <em>Too monolithic:</em> an <code>analyze_web_page</code> tool that fetches, parses, fills forms and queries a database. When it fails, you cannot tell which step broke.</p>
+<blockquote>
+<p><strong>Principle:</strong> composability over monoliths.</p>
+</blockquote>
+<h3 id="43-context-what-the-model-sees-on-every-call">4.3 Context: what the model sees on every call</h3>
+<p>Because each call is stateless, everything the model needs must be packed into the prompt every time:</p>
+<ul>
+<li>system prompt</li>
+<li>conversation history</li>
+<li>retrieved documents (RAG)</li>
+<li>tool results</li>
+<li>attached files</li>
+<li>user-authored rules such as <code>AGENTS.md</code>, and skills</li>
+</ul>
+<p>Each turn you answer one question: <strong>"What should the model know right now?"</strong> Answering it well is <strong>context engineering</strong>. It differs from prompt engineering because a prompt is written once, while context is a moving target rebuilt every turn.</p>
+<p><strong>Good design</strong>
+- <strong>Always have a system prompt.</strong> It is the builder's control plane: who the agent is, what tools it has, what good behavior looks like in its role. A coding agent and a travel agent need different definitions of "good".
+- <strong>Keep builder and user instructions separate.</strong> The builder writes the system prompt. The user writes files like <code>AGENTS.md</code>. Both enter the context.
+- <strong>Choose a history strategy.</strong> <em>Full replay</em> (send everything), <em>compaction</em> (summarise older turns, optionally keeping a pointer to a file holding the full log), or <em>truncation</em>.
+- <strong>Retrieve only what this step needs.</strong> Do not paste a whole language manual to write one pattern.</p>
+<h3 id="44-environment-where-tools-run">4.4 Environment: where tools run</h3>
+<p>Every tool with side effects needs a target: a file system for <code>read_file</code>, a shell for <code>bash</code>, a network for <code>fetch</code>, a database for <code>query_db</code>.</p>
+<p><strong>Good design</strong>
+- <strong>Bounded.</strong> Restrict file access to a workspace (not the whole machine), restrict network access with allow or deny lists, and limit database operations (for example, no deletes). Bounding limits the blast radius of mistakes and attacks.
+- <strong>Reproducible.</strong> Give each task a clean environment, so a failure points at the agent and not at leftover files or processes.
+- <strong>Inspectable.</strong> You must be able to see the files created, commands run and processes spawned.</p>
+<p><strong>Soft versus hard constraints</strong>
+- A <strong>soft constraint</strong> is an instruction in the prompt ("never delete the passwords file"). The model may ignore it.
+- A <strong>hard constraint</strong> is enforced by the harness (the tool simply cannot delete outside the workspace). Safety belongs in hard constraints.</p>
+<h3 id="45-memory-persistence">4.5 Memory: persistence</h3>
+<p>Models have no built-in memory. Anything that "remembers" does so because a harness stores and re-injects information.</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Short-term</th>
+<th>Long-term</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Scope</td>
+<td>Within one session or task</td>
+<td>Across sessions</td>
+</tr>
+<tr>
+<td>Holds</td>
+<td>History, scratchpad notes, tool results, referenced files</td>
+<td>User profile, preferences, project facts, pointers into a codebase</td>
+</tr>
+<tr>
+<td>Fidelity</td>
+<td>Full</td>
+<td>Compressed (facts, embeddings)</td>
+</tr>
+<tr>
+<td>Budget</td>
+<td>Large</td>
+<td>Small: the context window is mostly spoken for</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Good design</strong>
+- Design the two kinds differently.
+- Store durable, high-value facts. Do <strong>not</strong> store raw tool output or documents you can retrieve again.
+- <strong>Write triggers belong to the harness.</strong> Decide explicitly when memory is written (end of session, after a particular tool call, on an event). Letting the model decide produces noisy memory that is impossible to debug. The model supplies <em>content</em>; the harness controls <em>operations</em>.
+- <strong>Bound retrieval.</strong> Pull only what is relevant to the current request, never the whole store.</p>
+<h3 id="46-observability-seeing-what-happened">4.6 Observability: seeing what happened</h3>
+<p>Agents are non-deterministic and can run for minutes or hours. When something goes wrong you must be able to answer: <em>what did it do, in what order, with what inputs, and why?</em> The model cannot reliably report its own latency or token use, so you instrument the harness.</p>
+<p><strong>Good design</strong>
+- <strong>Log every model call:</strong> full context, response, latency, input and output tokens. This is your ground truth.
+- <strong>Log every tool call:</strong> arguments, result, start and end time.
+- <strong>Use traces.</strong> One model call is a <strong>span</strong>. A whole session is a <strong>trace</strong>, tied together by a trace ID so you can replay it end to end.
+- <strong>Build evals.</strong> A fixed set of tasks with expected outputs gives you a score. If a score drops after a change (say 0.80 to 0.65), you have a regression.
+- Collect enough to pinpoint problems, but not so much that noise hides them.</p>
+<hr />
+<h2 id="5-how-the-parts-connect">5. How the parts connect</h2>
+<pre class="mermaid">flowchart LR
+    U[User prompt] --&gt; L{{Loop}}
+    L --&gt; C[Context assembly]
+    C --&gt; M[Model]
+    M --&gt;|tool call| L
+    L --&gt;|dispatch| T[Tool]
+    T --&gt; E[(Environment)]
+    E --&gt;|result| L
+    L --&gt; ST[Short-term memory]
+    L -.trigger.-&gt; LT[Long-term memory]
+    LT -.retrieve.-&gt; C
+    L --&gt; O[Observability]
+    M --&gt; O
+    T --&gt; O
+    L --&gt;|done| R[Final answer]
+</pre>
+
+<p>One full turn:
+1. The <strong>loop</strong> receives the prompt and asks <strong>context engineering</strong> to assemble the call.
+2. The <strong>model</strong> answers. If it asks for a tool, the loop dispatches it.
+3. The <strong>tool</strong> executes in the <strong>environment</strong> and produces a result.
+4. The loop observes the result. It updates <strong>short-term memory</strong> every turn, and <strong>long-term memory</strong> only when a trigger fires.
+5. Context is assembled again with history, relevant tool results, retrieved documents and rules, and the next call goes out.
+6. This repeats until an exit condition is met.
+7. <strong>Observability</strong> instruments the whole path and feeds dashboards such as LangSmith or Langfuse.</p>
+<p>The loop is the coordinator: whether the agent is single or multi-agent, gathers the right context, or saves the right memories all depends on the decisions the loop makes.</p>
+<hr />
+<h2 id="6-real-harnesses-decomposed">6. Real harnesses, decomposed</h2>
+<table>
+<thead>
+<tr>
+<th>Component</th>
+<th>Claude Code</th>
+<th>Cursor</th>
+<th>Codex</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Loop</td>
+<td>ReAct loop with completion criteria and a step budget</td>
+<td>Chat and completion loops</td>
+<td>Task loop inside a sandbox</td>
+</tr>
+<tr>
+<td>Tools</td>
+<td>Small set: Read, Edit, Bash, Glob, Grep, a task tool, MCP connector</td>
+<td>File and edit actions</td>
+<td>Read, edit, run tests, execute code</td>
+</tr>
+<tr>
+<td>Context</td>
+<td>System prompt, history, tool results, <code>CLAUDE.md</code>, file references</td>
+<td>Rules, codebase index, open file, @-mentioned files, recent edits</td>
+<td>Cloned repo in the sandbox</td>
+</tr>
+<tr>
+<td>Environment</td>
+<td>Your machine, with destructive operations guarded</td>
+<td>Your IDE workspace</td>
+<td><strong>Disposable sandbox container</strong></td>
+</tr>
+<tr>
+<td>Memory</td>
+<td><code>CLAUDE.md</code> (can point to the <code>AGENTS.md</code> standard), layered at repo, user and system level</td>
+<td>Rules persist across sessions; chat history is short-term</td>
+<td>Changes returned as a pull request</td>
+</tr>
+<tr>
+<td>Observability</td>
+<td>Every tool call shown live</td>
+<td>Visible edits</td>
+<td>Sandbox results reviewed before accepting</td>
+</tr>
+</tbody>
+</table>
+<p>Three design bets worth noticing:
+- <strong>Claude Code</strong> bets on a few sharp, general tools that the model composes, rather than many bespoke ones.
+- <strong>Cursor's</strong> edge is context: rules act as the system layer, the index as retrieval, the open file as the focus, @-mentions as attachments and recent edits as history. The model is the same one everyone uses; the assembled context is what differs.
+- <strong>Codex</strong> puts every task in a throwaway container, so running untrusted code is routine. Only the successful changes come back, as a pull request.</p>
+<hr />
+<h2 id="7-design-checklist">7. Design checklist</h2>
+<ul>
+<li>[ ] Loop has a termination condition, a step budget and error-as-observation handling</li>
+<li>[ ] Tools are small, named clearly, composable and return structured results</li>
+<li>[ ] A system prompt exists and is kept separate from user-authored rules</li>
+<li>[ ] History strategy chosen (replay, compaction or truncation) and retrieval kept narrow</li>
+<li>[ ] Environment is bounded, reproducible per task and inspectable</li>
+<li>[ ] Safety rules are hard constraints enforced by the harness</li>
+<li>[ ] Short-term and long-term memory designed separately; write triggers live in the harness</li>
+<li>[ ] Every model call and tool call is logged, grouped into traces, with evals for key tasks</li>
+</ul>
+<hr />
+<h2 id="8-exercises">8. Exercises</h2>
+<ol>
+<li><strong>Gap hunt.</strong> Pick an AI chatbot you use. Write one concrete example of each of the five gaps, and name the component that would close it.</li>
+<li><strong>Loop on paper.</strong> Write pseudocode for a loop with a step budget of 5, error-as-observation handling and a <code>DONE</code> stop marker.</li>
+<li><strong>Extend the demo.</strong> Run <code>demo.py</code> from section 2. Then make the model <em>lie</em>: ask it to "confirm you saved the file" and check the folder. Write down what you learned about trusting model claims.</li>
+<li><strong>Right-size it.</strong> You have <code>get_name</code>, <code>get_ext</code>, <code>join_name</code>, <code>read_content</code> and <code>analyze_site</code> (fetch, parse, fill forms, query a database). Redesign them into a composable set and justify each change.</li>
+<li><strong>Soft versus hard.</strong> Your agent must never delete files outside <code>./workspace</code>. Write one soft constraint and one hard constraint. Which can you trust, and why?</li>
+<li><strong>Write triggers.</strong> For a customer-support agent, define three long-term-memory write triggers and what each stores.</li>
+<li><strong>Trace design.</strong> List the fields you would log for a model-call span and for a tool-call span.</li>
+<li><strong>Decompose a product.</strong> Choose any agent product you know and fill in a six-row table (loop, tools, context, environment, memory, observability).</li>
+</ol>
+<hr />
+<h2 id="9-revision-cards">9. Revision cards</h2>
+<p><strong>Q:</strong> What does a raw LLM actually produce?
+<strong>A:</strong> A probability distribution over next tokens, which becomes text that <em>describes</em> actions.</p>
+<p><strong>Q:</strong> Name the five gaps.
+<strong>A:</strong> No execution, no durable state, no fresh knowledge, no verification, no environment.</p>
+<p><strong>Q:</strong> Define the harness in one line.
+<strong>A:</strong> The engineered system around a model that turns text output into action, persistence and measurable behavior.</p>
+<p><strong>Q:</strong> List the six components.
+<strong>A:</strong> Loop, tools, context, environment, memory, observability.</p>
+<p><strong>Q:</strong> Give four ways a loop can stop.
+<strong>A:</strong> A done marker, a stop sequence or finish reason, a step budget, an error threshold.</p>
+<p><strong>Q:</strong> What should a loop do when a tool fails?
+<strong>A:</strong> Return the error to the model as an observation instead of crashing.</p>
+<p><strong>Q:</strong> Why prefer small composable tools?
+<strong>A:</strong> The model can combine them for unplanned tasks, and failures are easy to localise.</p>
+<p><strong>Q:</strong> What question drives context engineering?
+<strong>A:</strong> "What should the model know right now?"</p>
+<p><strong>Q:</strong> Soft versus hard constraint?
+<strong>A:</strong> A prompt instruction the model can ignore versus a rule enforced by the harness.</p>
+<p><strong>Q:</strong> Who writes the system prompt, and who writes <code>AGENTS.md</code>?
+<strong>A:</strong> The builder writes the system prompt; the user writes <code>AGENTS.md</code>.</p>
+<p><strong>Q:</strong> Why should the harness own long-term memory write triggers?
+<strong>A:</strong> Model-chosen writes are noisy and impossible to debug.</p>
+<p><strong>Q:</strong> Span versus trace?
+<strong>A:</strong> A span is one call; a trace groups a whole session under one trace ID.</p>
+<p><strong>Q:</strong> Why log every model call?
+<strong>A:</strong> It is the ground truth for debugging, cost and evaluation.</p>
+<p><strong>Q:</strong> In the demo, which of read, summarize and write could the model perform?
+<strong>A:</strong> Only summarize.</p><div class="widget" id="w"><h3>Interactive: explore the six components</h3><div id="btns"></div><p id="out" style="margin-top:12px"></p></div>
+<script>
+const D={"Loop":["Orchestrator. Calls the model, appends history, dispatches tools, decides when to stop.","Closes: control flow and multi-turn behaviour. Fail mode: runs forever or crashes on a tool error."],
+"Tools":["Functions the model can request. Small, well-named, composable beats many bespoke tools.","Closes: no-execution gap. Fail mode: over-split or monolithic tools."],
+"Context":["Everything fed into each call: system prompt, history, retrieved docs, tool results, files.","Closes: no-fresh-knowledge gap. Fail mode: burying the model in irrelevant text."],
+"Environment":["Where tools run: files, shell, network, DB. Bounded, reproducible, inspectable.","Closes: no-environment gap. Fail mode: unbounded blast radius; soft-only constraints."],
+"Memory":["Short-term (session, full fidelity) and long-term (cross-session, compressed, harness-controlled writes).","Closes: no-durable-state gap. Fail mode: model-chosen writes, dumping all memory into context."],
+"Observability":["Logs, traces (spans grouped by trace ID), latency/tokens, evals.","Closes: no-verification/measurement gap. Fail mode: too little or too noisy data."]};
+const b=document.getElementById('btns'),o=document.getElementById('out');
+Object.keys(D).forEach((k,i)=>{const x=document.createElement('button');x.textContent=k;x.onclick=()=>{[...b.children].forEach(c=>c.classList.remove('on'));x.classList.add('on');o.innerHTML='<b>'+k+'</b><br>'+D[k][0]+'<br><em>'+D[k][1]+'</em>'};b.appendChild(x);if(!i)x.click()});
+</script>
+</main>
+<script type="module">import m from "https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.esm.min.mjs";m.initialize({startOnLoad:false,theme:matchMedia('(prefers-color-scheme: dark)').matches?'dark':'default'});await m.run({querySelector:'.mermaid'});</script>
+</body></html>

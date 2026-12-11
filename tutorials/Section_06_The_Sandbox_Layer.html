@@ -1,0 +1,995 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Section 6: The Sandbox Layer</title>
+<style>
+:root{--bg:#fafaf7;--fg:#1f2328;--mut:#59636e;--acc:#c2410c;--card:#fff;--bd:#e5e2d9}
+@media(prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e6e6e6;--mut:#9aa4af;--acc:#fb923c;--card:#1e2126;--bd:#2f343b}}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.65 system-ui,-apple-system,Segoe UI,sans-serif}
+main{max-width:860px;margin:0 auto;padding:40px 22px 80px}
+h1{font-size:2rem;border-bottom:3px solid var(--acc);padding-bottom:.4rem}h2{margin-top:2.4rem;border-bottom:1px solid var(--bd);padding-bottom:.3rem}h3{color:var(--acc)}
+table{border-collapse:collapse;width:100%;margin:1rem 0;font-size:.93rem}th,td{border:1px solid var(--bd);padding:8px 10px;text-align:left;vertical-align:top}th{background:var(--card)}
+blockquote{border-left:4px solid var(--acc);margin:1rem 0;padding:.2rem 1rem;background:var(--card);color:var(--mut)}
+code{background:var(--card);padding:1px 5px;border-radius:4px;border:1px solid var(--bd)}pre{background:var(--card);padding:14px;border-radius:8px;overflow:auto;border:1px solid var(--bd)}
+.mermaid{background:var(--card);text-align:center}
+.widget{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:16px;margin:1.5rem 0}
+.widget button{margin:3px;padding:7px 12px;border-radius:8px;border:1px solid var(--bd);background:var(--bg);color:var(--fg);cursor:pointer;font:inherit}
+.widget button.on{background:var(--acc);color:#fff;border-color:var(--acc)}
+</style></head><body><main><h1 id="section-6-the-sandbox-layer">Section 6: The Sandbox Layer</h1>
+<p>Your agent can run any shell command, and right now it runs them on your own machine. That was fine while you were the only user. In this section you move command execution into a disposable Docker container, so the agent can install packages, write scripts and fetch web pages without touching your real environment. You also clean up the project's configuration and build a custom container image with the runtimes a general coding agent needs.</p>
+<p>By the end you will be able to:
+- explain, with concrete examples, why running agent commands on the host does not scale beyond one developer
+- state the four properties a good agent environment needs
+- move constants into a config module and the system prompt into a text file, and decide what should stay in code
+- build a <code>Sandbox</code> class that owns a container's lifecycle (start, execute, stop, orphan cleanup)
+- justify session-scoped containers, a bind-mounted workspace and prefix-based orphan cleanup
+- write a Dockerfile for an agent environment and explain each decision in it
+- run a real web-scraping task inside the sandbox, and list what the sandbox does and does not protect</p>
+<h2 id="contents">Contents</h2>
+<ol>
+<li><a href="#1-why-local-execution-does-not-scale">Why local execution does not scale</a></li>
+<li><a href="#2-step-1-extract-configuration-and-the-system-prompt">Step 1: Extract configuration and the system prompt</a></li>
+<li><a href="#3-step-2-design-the-sandbox">Step 2: Design the sandbox</a></li>
+<li><a href="#4-step-3-build-the-sandbox-class">Step 3: Build the Sandbox class</a></li>
+<li><a href="#5-step-4-run-bash-inside-the-container">Step 4: Run bash inside the container</a></li>
+<li><a href="#6-step-5-a-custom-image-with-a-dockerfile">Step 5: A custom image with a Dockerfile</a></li>
+<li><a href="#7-step-6-a-web-scraping-task">Step 6: A web-scraping task</a></li>
+<li><a href="#8-what-the-sandbox-does-and-does-not-protect">What the sandbox does and does not protect</a></li>
+<li><a href="#9-final-code-state">Final code state</a></li>
+<li><a href="#10-design-decisions-and-trade-offs">Design decisions and trade-offs</a></li>
+<li><a href="#11-hardening-ideas-analysis-beyond-the-reference-code">Hardening ideas (analysis beyond the reference code)</a></li>
+<li><a href="#12-exercises">Exercises</a></li>
+<li><a href="#13-revision-cards">Revision cards</a></li>
+</ol>
+<blockquote>
+<p><strong>Code provenance.</strong> Every code block is copied verbatim from the reference repository's per-lesson branches. Explanations, tables and exercises are original. Points marked "my analysis" come from reading code and public documentation, not from running Docker.</p>
+</blockquote>
+<hr />
+<h2 id="1-why-local-execution-does-not-scale">1. Why local execution does not scale</h2>
+<p>Running the agent's commands directly on your computer is a sensible way to learn. You wrote the harness, you know what you asked for, and you accept the consequences. The moment you hand the harness to teammates, customers or open-source users, three problems appear that no amount of prompt tuning or extra tools can fix.</p>
+<h3 id="problem-1-pollution-of-the-host">Problem 1: Pollution of the host</h3>
+<ul>
+<li><strong>Packages stay.</strong> When the agent runs <code>pip install pandas</code>, pandas lands in the real Python environment (global or virtual). Every package installed for one task is still there for the next.</li>
+<li><strong>Files linger.</strong> A downloaded file stays in the workspace. It might hold sensitive data, and it silently eats storage.</li>
+<li><strong>Full permissions.</strong> The shell runs with <em>your</em> permissions. Anything you can do, the agent's bash tool can do. A change made outside the workspace persists, and you probably have no log or audit trail to explain it later.</li>
+<li><strong>Unknown end state.</strong> A week later you discover a package is installed system-wide and cannot say when or why.</li>
+<li><strong>Fear of experimenting.</strong> If every task might leave a mess, you try fewer tasks.</li>
+</ul>
+<h3 id="problem-2-concurrency-and-scale">Problem 2: Concurrency and scale</h3>
+<p>A team of 30 engineers means 30 sessions. A public product means thousands.
+- Agents sharing one machine collide on files, fight over one Python environment and tangle each other's git repositories.
+- Separate folders do not help much. They still share one operating system, one <code>PATH</code> and one set of processes, so one agent's mistake can disturb another.
+- You cannot reset a shared host between sessions short of reinstalling the machine.
+- You cannot template it: your laptop has one Python, one Node and a pile of packages, while the next user's laptop has different versions of everything.</p>
+<h3 id="problem-3-replicability">Problem 3: Replicability</h3>
+<p>No two machines are the same: installed dependencies, file layout, network policy, permissions. The same agent behaves differently on each. You cannot ship a product whose behaviour depends on whose laptop it runs on.</p>
+<h3 id="the-common-cause-the-environment">The common cause: the environment</h3>
+<p>All three problems come from the <em>environment</em>. The fix is to give every agent its own, with four properties:</p>
+<table>
+<thead>
+<tr>
+<th>Property</th>
+<th>Problem it solves</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Starts from a known state</strong></td>
+<td>Pollution. Every session begins identical: same files, packages, utilities.</td>
+</tr>
+<tr>
+<td><strong>Disposable</strong></td>
+<td>Reset. When the session ends you throw it away.</td>
+</tr>
+<tr>
+<td><strong>Replicable from a definition</strong></td>
+<td>Templating. A written recipe defines the standard environment.</td>
+</tr>
+<tr>
+<td><strong>Spawnable many times</strong></td>
+<td>Concurrency. You can run several at once.</td>
+</tr>
+</tbody>
+</table>
+<p>A container gives you all four.</p>
+<hr />
+<h2 id="2-step-1-extract-configuration-and-the-system-prompt">2. Step 1: Extract configuration and the system prompt</h2>
+<p>Before building the sandbox, tidy up. Runtime constants are currently scattered across three modules: <code>agent.py</code> (model, step budget, system prompt), <code>bash.py</code> (timeout, allow-list, deny-list) and <code>git.py</code> (timeout). They are all the same kind of thing: <strong>knobs someone deploying the harness wants to adjust without editing behaviour code.</strong> The sandbox will add more of them.</p>
+<h3 id="two-extractions">Two extractions</h3>
+<p><strong>1. The system prompt moves into a text file</strong> (<code>harness/prompts/system.txt</code>). It is content, not code. As plain text it needs no escaping or interpolation, and it has grown long enough to deserve its own file. Because it is loaded with a path rather than imported, the folder needs no <code>__init__.py</code>.</p>
+<p><strong>2. The constants move into <code>harness/config.py</code>.</strong> A Python module was chosen over JSON, YAML or TOML to avoid parsing overhead. (Other tools choose JSON settings files; both are reasonable.)</p>
+<pre><code class="language-python">&quot;&quot;&quot;Runtime configuration for the harness.
+
+All values here are *configuration* — knobs someone using the harness
+would adjust without changing behavior code. Deep behavioral constants
+(e.g., BUDGET_HIT_MESSAGE, AGENTS_MD_TEMPLATE) stay in their behavior
+modules, because they're part of what the harness *is*, not values it
+happens to use.
+
+&quot;&quot;&quot;
+
+# -- Model configuration --
+# The chat completion model the harness calls. Any OpenAI-compatible
+# model ID works (e.g., &quot;gpt-4o-mini&quot;, &quot;kimi-k2.6&quot;).
+MODEL: str = &quot;gpt-4o-mini&quot;
+
+
+# -- ReAct loop bounds --
+# Maximum number of tool-call rounds per user turn. When hit, the harness
+# forces the model to summarize what it did and hand control back to the
+# user. See Lesson 4.4 for the loop's design and behavior.
+STEP_BUDGET: int = 25
+
+
+# -- Tool timeouts (seconds) --
+# Per-command execution timeouts. Longer for bash (covers real work like
+# installs) than for git (should always be fast on a local repo).
+BASH_TIMEOUT: int = 60
+GIT_TIMEOUT: int = 10
+
+
+# -- Bash command policy --
+# Allow-list of permitted commands (matched against the first token of
+# each chain segment). Empty = permissive.
+ALLOW_LIST: set[str] = set()
+
+# Deny-list of forbidden commands. Empty = no denials.
+# Precedence: deny wins on conflict. See Lesson 4.5.
+DENY_LIST: set[str] = set()
+</code></pre>
+<h3 id="what-stays-in-code">What stays in code</h3>
+<p>Not every constant belongs in config. Values that define <em>what the harness is</em>, as opposed to values it merely <em>uses</em>, stay with the behaviour they belong to:</p>
+<table>
+<thead>
+<tr>
+<th>Stays in code</th>
+<th>Why</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>BUDGET_HIT_MESSAGE</code></td>
+<td>It is a system message that shapes behaviour</td>
+</tr>
+<tr>
+<td><code>WORKSPACE</code></td>
+<td>Tied to how the file tools enforce their fence</td>
+</tr>
+<tr>
+<td><code>_CHAIN_SEPARATORS</code></td>
+<td>Part of how the policy parser works</td>
+</tr>
+<tr>
+<td><code>AGENTS_MD_TEMPLATE</code></td>
+<td>Defines the memory file's shape</td>
+</tr>
+</tbody>
+</table>
+<p>Decide case by case as the harness grows.</p>
+<h3 id="load-the-prompt-from-its-file">Load the prompt from its file</h3>
+<pre><code class="language-python">SYSTEM_PROMPT = (Path(__file__).parent / &quot;prompts&quot; / &quot;system.txt&quot;).read_text()
+</code></pre>
+<h3 id="verify-you-broke-nothing">Verify you broke nothing</h3>
+<p>Run two quick checks, then start the agent and ask for the commit history:</p>
+<pre><code class="language-bash">python -c &quot;from harness import config; print(config.MODEL, config.STEP_BUDGET, config.BASH_TIMEOUT)&quot;
+python -c &quot;from pathlib import Path; p = Path('harness/prompts/system.txt'); print(p.exists(), len(p.read_text()))&quot;
+</code></pre>
+<p>The first prints your three settings. The second should print <code>True</code> and a length in the thousands (3196 in the reference run; yours will differ slightly with copy and whitespace).</p>
+<h3 id="two-things-this-refactor-changes-quietly-my-analysis">Two things this refactor changes quietly (my analysis)</h3>
+<ol>
+<li><strong>Policy lists reset to empty.</strong> In this version of <code>config.py</code>, both lists are empty, which means <em>permissive</em>. If you had configured lists in <code>bash.py</code> earlier, the move wipes them unless you copy them across.</li>
+<li><strong>The model name no longer follows the key.</strong> <code>MODEL</code> is a single value in config. The client is still chosen by which API key is present. If you use the alternative provider, you must edit <code>MODEL</code> by hand to match, or the client and model will disagree.</li>
+</ol>
+<hr />
+<h2 id="3-step-2-design-the-sandbox">3. Step 2: Design the sandbox</h2>
+<p>You will build a class that manages a Docker container. Then the bash tool will stop calling <code>subprocess</code> and ask the sandbox to run commands instead. File tools, git tools and memory keep working on the host, so you still see your files and your git history on your own machine.</p>
+<h3 id="decision-1-one-container-per-session-not-per-command">Decision 1: one container per session, not per command</h3>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Per command</th>
+<th><strong>Per session</strong> (chosen)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Isolation</td>
+<td>Strongest on paper</td>
+<td>Strong within the session</td>
+</tr>
+<tr>
+<td>Packages</td>
+<td>Lost after every command</td>
+<td>Persist for the session</td>
+</tr>
+<tr>
+<td>Speed</td>
+<td>Pays container start-up for every command</td>
+<td>Pays it once</td>
+</tr>
+<tr>
+<td>Realistic?</td>
+<td>No</td>
+<td>Yes</td>
+</tr>
+</tbody>
+</table>
+<p>Per-command isolation breaks the most ordinary workflow. If one command installs pandas and the next runs a script that needs it, the second fails, because the first container is already gone. A session-scoped container keeps installs, temporary files and environment variables for the whole session and discards them afterwards. (Try this in the lab at the bottom of the page.)</p>
+<h3 id="decision-2-bind-mount-the-workspace">Decision 2: bind-mount the workspace</h3>
+<p>The workspace folder on your machine appears at the same path inside the container, and edits on either side are visible immediately on the other.
+- The file tools and git tools run on the host and need those files.
+- You want to open and inspect the agent's output yourself.
+- The container's bash needs the same files.
+- Package installs stay inside the container, not in your workspace. That is part of the isolation.</p>
+<h3 id="decision-3-clean-up-orphans-on-startup">Decision 3: clean up orphans on startup</h3>
+<p>On a normal exit the harness removes its container. But a hard kill, a crash or a power loss skips that code and leaves the container running. So every container gets a <strong>name prefix</strong>, and before starting a new one the harness scans for old containers with that prefix and removes them. Cleanup therefore happens at both ends: orphans on startup, the current container on exit. This is a <strong>self-healing</strong> pattern.</p>
+<blockquote>
+<p><strong>Trade-off:</strong> the cleanup removes <em>any</em> container with the prefix, including a legitimate one belonging to another running session. It is correct only when one session runs per machine. For multi-user or concurrent use you need a different way to tell dead containers from live ones.</p>
+</blockquote>
+<h3 id="decision-4-a-placeholder-image-first">Decision 4: a placeholder image first</h3>
+<p>You start with the stock <code>python:3.11-slim</code> image to test the mechanism with Python-only tasks. The next step replaces it with your own image. The image name lives in config, so swapping is a one-line change.</p>
+<h3 id="decision-5-how-the-bash-tool-gets-the-sandbox">Decision 5: how the bash tool gets the sandbox</h3>
+<p>There is a timing problem. The bash tool module loads first, but the sandbox is created at run time, and the tool needs it. The simple answer is a <strong>module-level variable plus a setter function</strong>: the agent creates the sandbox and hands it to the bash module once at startup. It is the smallest step up from hard-coding the dependency.</p>
+<hr />
+<h2 id="4-step-3-build-the-sandbox-class">4. Step 3: Build the Sandbox class</h2>
+<h3 id="prerequisites">Prerequisites</h3>
+<ol>
+<li><strong>Docker running.</strong> On Windows or macOS install Docker Desktop. On Linux install the engine. Check it with two commands: <code>docker --version</code> only proves the program is installed, while <code>docker ps</code> proves the background service is running. If you see "cannot connect to the Docker daemon", start Docker first.</li>
+<li><strong>The Docker Python SDK.</strong> Add <code>docker&gt;=7.0</code> to <code>requirements.txt</code> and reinstall inside your virtual environment.</li>
+</ol>
+<h3 id="new-configuration">New configuration</h3>
+<p>Four values describe the sandbox: the image, the path where the workspace is mounted inside the container, how long to wait for the container to start (30 seconds), and the name prefix <code>agent-harness-</code>. They appear in the final config shown in Section 9.</p>
+<h3 id="the-class">The class</h3>
+<pre><code class="language-python">&quot;&quot;&quot;Sandbox: a Docker container wrapper managing its lifecycle for the harness.
+
+Owns the container. Exposes an execute() method for running commands inside.
+The bash tool asks the sandbox to run things; the sandbox knows Docker; the
+bash tool stays Docker-unaware.
+&quot;&quot;&quot;
+
+import uuid
+import docker
+from docker.errors import DockerException, NotFound
+
+from harness.tools.filesystem import WORKSPACE
+from harness.config import (
+    SANDBOX_IMAGE,
+    SANDBOX_WORKSPACE_PATH,
+    SANDBOX_STARTUP_TIMEOUT,
+    SANDBOX_CONTAINER_PREFIX,
+    BASH_TIMEOUT,
+)
+
+
+class Sandbox:
+    &quot;&quot;&quot;Owns a Docker container for the agent's session.
+
+    Lifecycle:
+    - start() — clean up orphans from prior sessions, create and start a
+      fresh container, bind-mount the workspace.
+    - execute(command) — run a shell command inside the container, return
+      the combined output plus exit code.
+    - stop() — stop and remove the container.
+
+    Use as a context manager where possible so teardown is guaranteed:
+
+        with Sandbox() as sb:
+            sb.execute(&quot;ls&quot;)
+            ...
+
+    Or call start()/stop() explicitly for cases where a context manager
+    isn't the right shape (e.g., the agent's main loop in agent.py).
+    &quot;&quot;&quot;
+
+    def __init__(self) -&gt; None:
+        # Step 1: connect to the Docker daemon. This raises DockerException
+        # if the daemon isn't reachable (Docker Desktop not running, etc.).
+        self._client = docker.from_env()
+
+        # Step 2: give this container a unique name using our prefix.
+        # The prefix lets us identify and clean up orphans; the UUID
+        # suffix keeps each new container's name unique.
+        self._container_name = f&quot;{SANDBOX_CONTAINER_PREFIX}{uuid.uuid4().hex[:8]}&quot;
+
+        # Step 3: the container handle is set by start(); None until then.
+        self._container = None
+
+    def start(self) -&gt; None:
+        &quot;&quot;&quot;Clean up any orphan containers, then create and start a fresh one.&quot;&quot;&quot;
+        # Step 1: sweep away any containers left behind by prior sessions.
+        # Filter by name prefix — anything starting with agent-harness-
+        # is ours (or was ours) and should be removed.
+        self._cleanup_orphans()
+
+        # Step 2: create and start the container with the workspace bind-mounted.
+        # detach=True runs it in the background; without this the call would
+        # block. tty=True keeps the container alive after startup (otherwise
+        # a container with no active process exits immediately).
+        self._container = self._client.containers.run(
+            image=SANDBOX_IMAGE,
+            name=self._container_name,
+            command=&quot;sleep infinity&quot;,  # keeps the container running
+            detach=True,
+            tty=True,
+            working_dir=SANDBOX_WORKSPACE_PATH,
+            volumes={
+                str(WORKSPACE): {
+                    &quot;bind&quot;: SANDBOX_WORKSPACE_PATH,
+                    &quot;mode&quot;: &quot;rw&quot;,
+                },
+            },
+        )
+
+        # Step 3: wait for the container to reach the &quot;running&quot; state. Docker
+        # is usually fast (sub-second), but on first pull of an image or on
+        # a slow daemon it can take longer.
+        self._wait_for_running()
+
+    def execute(self, command: str) -&gt; tuple[int, str, str]:
+        &quot;&quot;&quot;Execute a shell command inside the running container.
+
+        Returns (exit_code, stdout, stderr). Times out if the command runs
+        longer than BASH_TIMEOUT seconds.
+        &quot;&quot;&quot;
+        if self._container is None:
+            raise RuntimeError(&quot;Sandbox.execute() called before start()&quot;)
+
+        # Wrap the command in `timeout N bash -c &quot;...&quot;` so the container's
+        # own `timeout` utility handles it — that way the container itself
+        # kills a hung process, not Python.
+        wrapped = f'timeout {BASH_TIMEOUT} bash -c {_shell_quote(command)}'
+
+        # exec_run returns an ExecResult with exit_code and output.
+        # We ask for separate stdout/stderr streams via demux=True so the
+        # bash tool can combine them however it wants.
+        result = self._container.exec_run(
+            wrapped,
+            demux=True,
+            workdir=SANDBOX_WORKSPACE_PATH,
+        )
+
+        exit_code = result.exit_code
+        stdout_bytes, stderr_bytes = result.output
+        stdout = (stdout_bytes or b&quot;&quot;).decode(&quot;utf-8&quot;, errors=&quot;replace&quot;)
+        stderr = (stderr_bytes or b&quot;&quot;).decode(&quot;utf-8&quot;, errors=&quot;replace&quot;)
+
+        return exit_code, stdout, stderr
+
+    def stop(self) -&gt; None:
+        &quot;&quot;&quot;Stop and remove the container.&quot;&quot;&quot;
+        if self._container is None:
+            return  # never started, nothing to clean up
+
+        try:
+            self._container.stop(timeout=5)
+        except DockerException:
+            # If stop fails, force removal below will still get it.
+            pass
+
+        try:
+            self._container.remove(force=True)
+        except NotFound:
+            # Already gone somehow. Fine.
+            pass
+
+        self._container = None
+
+    def _cleanup_orphans(self) -&gt; None:
+        &quot;&quot;&quot;Remove any leftover containers from prior crashed sessions.&quot;&quot;&quot;
+        # Find all containers whose name starts with our prefix. `all=True`
+        # includes stopped containers (a container the OS killed but never
+        # cleaned up will be in &quot;exited&quot; state, not running).
+        orphans = self._client.containers.list(
+            all=True,
+            filters={&quot;name&quot;: SANDBOX_CONTAINER_PREFIX},
+        )
+
+        for orphan in orphans:
+            try:
+                orphan.remove(force=True)
+            except DockerException:
+                # A concurrent process might be cleaning it up; ignore.
+                pass
+
+    def _wait_for_running(self) -&gt; None:
+        &quot;&quot;&quot;Block until the container's state is 'running', up to the timeout.&quot;&quot;&quot;
+        import time
+        deadline = time.time() + SANDBOX_STARTUP_TIMEOUT
+
+        while time.time() &lt; deadline:
+            self._container.reload()  # refresh state from Docker
+            if self._container.status == &quot;running&quot;:
+                return
+            time.sleep(0.1)
+
+        raise RuntimeError(
+            f&quot;Container {self._container_name} did not reach 'running' state &quot;
+            f&quot;within {SANDBOX_STARTUP_TIMEOUT}s (current: {self._container.status})&quot;
+        )
+
+    def __enter__(self) -&gt; &quot;Sandbox&quot;:
+        self.start()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -&gt; None:
+        self.stop()
+
+
+def _shell_quote(s: str) -&gt; str:
+    &quot;&quot;&quot;Quote a string for safe interpolation into a shell command.
+
+    We use single-quotes and escape any single-quote in the string itself
+    by ending the quote, adding an escaped ', and reopening the quote.
+    &quot;&quot;&quot;
+    return &quot;'&quot; + s.replace(&quot;'&quot;, &quot;'\\''&quot;) + &quot;'&quot;
+</code></pre>
+<pre><code class="language-python">&quot;&quot;&quot;Sandbox subpackage. Re-exports the public API.&quot;&quot;&quot;
+
+from harness.sandbox.docker_sandbox import Sandbox  # noqa: F401
+</code></pre>
+<h3 id="walkthrough">Walkthrough</h3>
+<p><strong>Setup (<code>__init__</code>).</strong> Connects to the Docker daemon (this raises an exception if Docker is not running). Builds a unique container name from the prefix plus eight characters of a UUID. The container handle starts empty.</p>
+<p><strong><code>start()</code>.</strong>
+1. Sweeps orphans first.
+2. Creates and starts the container with these settings:
+   - <code>command="sleep infinity"</code>: a container with no running process exits at once, so you give it one that never ends
+   - <code>detach=True</code>: run in the background
+   - <code>tty=True</code>: keep the container alive and behaving as if attached to a terminal
+   - <code>working_dir</code>: where commands start
+   - <code>volumes</code>: the bind mount, read-write
+3. Waits until Docker reports the state as <code>running</code>, polling every tenth of a second, and raises an error if that takes longer than the startup timeout. A first image pull is the usual reason for a slow start.</p>
+<p><strong><code>execute(command)</code>.</strong>
+- Refuses to run if <code>start()</code> was never called.
+- <strong>Wraps the command in the container's own <code>timeout</code> utility</strong> and passes it to <code>bash -c</code>. This means the <em>container</em> kills a hung process instead of Python giving up on it.
+- Quotes the command safely with <code>_shell_quote</code>: wrap it in single quotes, and turn each embedded single quote into "close quote, escaped quote, reopen quote".
+- Runs it with <code>exec_run</code>, asking for stdout and stderr separately (<code>demux=True</code>) so the bash tool can combine them as before.
+- Decodes the bytes to text, replacing undecodable characters, and returns <code>(exit_code, stdout, stderr)</code>.</p>
+<p><strong><code>stop()</code>.</strong> Does nothing if never started. Otherwise stops the container (giving it 5 seconds), force-removes it, and clears the handle so nothing refers to a dead container.</p>
+<p><strong>Context manager.</strong> <code>__enter__</code> calls <code>start()</code> and <code>__exit__</code> calls <code>stop()</code>, so <code>with Sandbox() as sb:</code> guarantees teardown. The agent's main loop uses explicit start and stop instead, because that shape suits it better.</p>
+<hr />
+<h2 id="5-step-4-run-bash-inside-the-container">5. Step 4: Run bash inside the container</h2>
+<h3 id="the-bash-tool-becomes-sandbox-aware">The bash tool becomes sandbox-aware</h3>
+<p>The top of <code>bash.py</code> gains the module-level variable and its setter:</p>
+<pre><code class="language-python">&quot;&quot;&quot;Bash tool: the meta-tool that gives the agent access to the shell.
+&quot;&quot;&quot;
+
+import subprocess
+from harness.tools.filesystem import WORKSPACE
+from harness.tools.registry import tool
+from harness.config import BASH_TIMEOUT, ALLOW_LIST, DENY_LIST
+from harness.sandbox import Sandbox
+
+# Module-level sandbox reference. Set once at startup by agent.py via
+# set_sandbox(). The bash tool reads this at call time. This is the
+# smallest step above hardcoding — the caller (agent.py) constructs the
+# dependency; the module that needs it accepts one at setup time.
+_sandbox: Sandbox | None = None
+
+def set_sandbox(sb: Sandbox) -&gt; None:
+    &quot;&quot;&quot;Called by agent.py at startup to wire the sandbox into this module.&quot;&quot;&quot;
+    global _sandbox
+    _sandbox = sb
+</code></pre>
+<p>The body of the tool changes from <code>subprocess.run</code> to <code>_sandbox.execute</code>. The policy check stays first and unchanged.</p>
+<pre><code class="language-python">
+    # Step 1: policy check before touching the sandbox. Fast rejection —
+    # no container work, no side effects.
+    policy_error = _check_policy(command)
+    if policy_error:
+        return policy_error
+
+    # Step 2: fail loudly if the sandbox wasn't wired up. This shouldn't
+    # happen in normal usage — agent.py calls set_sandbox at startup —
+    # but if it does, the error message says what went wrong.
+    if _sandbox is None:
+        return (
+            &quot;[bash error] Sandbox not initialized. This is a harness bug; &quot;
+            &quot;agent.py should have called set_sandbox() at startup.&quot;
+        )
+
+    # Step 3: ask the sandbox to execute. It returns (exit_code, stdout, stderr).
+    exit_code, stdout, stderr = _sandbox.execute(command)
+
+    # Step 4: combine output. Same _combine_output helper as before.
+    output = _combine_output(stdout, stderr) or &quot;(no output)&quot;
+
+    # Step 5: surface non-zero exit code with the [bash exit N] prefix.
+    if exit_code != 0:
+        return f&quot;[bash exit {exit_code}] {output}&quot;
+
+    return output
+</code></pre>
+<p>What changed:
+- If the sandbox was never wired in, the tool returns an explicit <code>[bash error]</code> that calls it a harness bug.
+- The output assembly and the <code>[bash exit N]</code> convention are untouched. The model sees the same format as before.
+- The explicit timeout message from the old subprocess version is gone. The container's <code>timeout</code> utility now ends a long command. (By convention that utility exits with status 124, so a timed-out command should now appear as <code>[bash exit 124]</code>. That is my analysis from how the utility is documented to behave, not something I ran.)</p>
+<h3 id="start-the-sandbox-and-always-stop-it">Start the sandbox and always stop it</h3>
+<pre><code class="language-python">def run():
+    &quot;&quot;&quot;Run the agent's conversation loop until the user quits.&quot;&quot;&quot;
+
+    # Step 1: start the sandbox and wire it into the bash tool.            
+    # This creates the Docker container, bind-mounts the workspace, and
+    # cleans up any orphan containers from prior crashed sessions.
+    sandbox = Sandbox()
+    sandbox.start()
+    set_sandbox(sandbox)
+
+    try:
+        # Load AGENTS.md and assemble the initial message list.       
+        # The first system message is the harness's prompt; the second is the
+        # project's accumulated memory.
+</code></pre>
+<p>The entire loop sits inside <code>try</code>, and the cleanup sits in <code>finally</code>:</p>
+<pre><code class="language-python">    finally:
+        # Step 2: tear down the sandbox no matter how run() exits.
+        # This runs on normal exit, on exception, on user Ctrl-C — but
+        # NOT on hard crashes (SIGKILL, power loss). The orphan cleanup
+        # in Sandbox.start() handles those on the next session start.
+        print(&quot;Stopping sandbox...&quot;)
+        sandbox.stop()
+        print(&quot;Sandbox stopped.&quot;)
+</code></pre>
+<p>The comment in the code explains the division of labour: <code>finally</code> runs on a normal exit, an exception and Ctrl-C, but <strong>not</strong> on a hard crash such as SIGKILL or power loss. Those leave a container behind, and the orphan sweep at the next start removes it.</p>
+<h3 id="what-to-verify">What to verify</h3>
+<ol>
+<li><strong>First run is slow.</strong> Docker pulls the base image once. Later runs reuse it.</li>
+<li><strong>The container exists.</strong> Docker Desktop (or <code>docker ps</code>) shows a container named with your prefix.</li>
+<li><strong>Commands run inside it.</strong> Ask the agent to run <code>hostname</code>. The answer matches the container ID, not your machine's name.</li>
+<li><strong>It is a different environment.</strong> Python reports its own version, and <code>pip list</code> shows only a handful of packages, far fewer than your host.</li>
+<li><strong>The bind mount works.</strong> Ask it to write a file with bash. The file shows up in your workspace folder on the host.</li>
+<li><strong>Cleanup works.</strong> Type <code>quit</code>. You see "Stopping sandbox..." and "Sandbox stopped.", and <code>docker ps</code> shows nothing.</li>
+</ol>
+<hr />
+<h2 id="6-step-5-a-custom-image-with-a-dockerfile">6. Step 5: A custom image with a Dockerfile</h2>
+<p>The stock Python image can only run Python. A general coding agent should be able to run JavaScript and use ordinary command-line tools. You write your own image.</p>
+<h3 id="decisions">Decisions</h3>
+<table>
+<thead>
+<tr>
+<th>Decision</th>
+<th>Choice</th>
+<th>Why</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Base image</td>
+<td><code>python:3.11-slim-bookworm</code></td>
+<td>Debian 12 with Python and pip already installed. Everything else you add yourself.</td>
+</tr>
+<tr>
+<td>Node.js</td>
+<td>Version 20 via the NodeSource installer</td>
+<td>Debian's own <code>nodejs</code> package is several major versions behind. See the note below on version 20's support status.</td>
+</tr>
+<tr>
+<td>Tool belt</td>
+<td>About a dozen packages: <code>git curl wget jq unzip zip less tree ripgrep fd-find sqlite3 openssl build-essential</code></td>
+<td>Enough that you will not need to rebuild the image for the rest of the course, small enough not to bloat it</td>
+</tr>
+<tr>
+<td>Deliberately omitted</td>
+<td><code>nano</code>, <code>vim</code>, <code>sudo</code>, Ruby, Go, Java</td>
+<td>The agent edits files with its own tools; the container already runs as root so <code>sudo</code> is pointless; add other languages only if you need them</td>
+</tr>
+<tr>
+<td>Location</td>
+<td><code>harness/sandbox/Dockerfile</code></td>
+<td>Keeps it scoped to the sandbox module so nobody mistakes it for the project's own Dockerfile</td>
+</tr>
+<tr>
+<td>Build method</td>
+<td>Manually, not from the harness</td>
+<td>A blocking build on first run is a frustrating experience. Build once, then the harness starts containers quickly.</td>
+</tr>
+</tbody>
+</table>
+<h3 id="the-dockerfile">The Dockerfile</h3>
+<pre><code class="language-dockerfile"># Custom image for the agent-harness sandbox.
+# Built from the official python:3.11-slim-bookworm image — Debian 12
+# with Python 3.11 and pip. Everything else (Node, CLI toolbelt) is
+# added below.
+
+FROM python:3.11-slim-bookworm
+
+# Set noninteractive mode so apt doesn't try to prompt.
+ENV DEBIAN_FRONTEND=noninteractive
+
+# --- System CLIs ---
+# Install common utilities the agent may use via bash. We do this in a
+# single RUN command to keep the image layer count small and to allow apt's
+# cache to be cleaned up in the same layer.
+RUN apt-get update &amp;&amp; apt-get install -y --no-install-recommends \
+    git \
+    curl \
+    wget \
+    jq \
+    unzip \
+    zip \
+    less \
+    tree \
+    ripgrep \
+    fd-find \
+    sqlite3 \
+    openssl \
+    build-essential \
+ &amp;&amp; rm -rf /var/lib/apt/lists/*
+
+# Debian names the fd binary `fdfind` to avoid conflict with an older tool.
+# Symlink `fd` -&gt; `fdfind` so the agent (and any script it writes) can use
+# the standard name.
+RUN ln -s /usr/bin/fdfind /usr/local/bin/fd
+
+# --- Node.js 20 LTS ---
+# Install via NodeSource. This is the standard production-grade way to get
+# a current Node on a Debian/Ubuntu system — Debian's own nodejs package
+# is often several major versions behind.
+RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
+ &amp;&amp; apt-get install -y --no-install-recommends nodejs \
+ &amp;&amp; rm -rf /var/lib/apt/lists/*
+
+# --- Working directory ---
+# When a bash command runs inside the container, it starts here. This is
+# also where the host's workspace bind-mounts (see harness/config.py's
+# SANDBOX_WORKSPACE_PATH).
+WORKDIR /workspace
+
+# Sanity: the base image already includes `sleep`, and the Sandbox class
+# runs `sleep infinity` as the container's main process, so we don't need
+# to set a CMD or ENTRYPOINT here. The container runs as long as we tell
+# it to, executes commands via exec_run.
+</code></pre>
+<p>Notes on the file:
+- <code>DEBIAN_FRONTEND=noninteractive</code> stops the package manager from asking questions during the build.
+- One <code>RUN</code> for all the apt packages, with the package-list cache deleted in the same step, keeps the number of image layers and the final size down.
+- <code>fd-find</code> installs a binary called <code>fdfind</code> on Debian. A symlink gives it the standard name <code>fd</code>.
+- No <code>CMD</code> or <code>ENTRYPOINT</code> is needed because the sandbox starts the container with <code>sleep infinity</code> and uses <code>exec_run</code> for everything else.</p>
+<h3 id="build-and-wire-it-in">Build and wire it in</h3>
+<p>Build the image yourself from the project root (the final <code>.</code> is the build context, which is required even if unused):</p>
+<pre><code class="language-bash">docker build -f harness/sandbox/Dockerfile -t agent-harness:0.1 .
+</code></pre>
+<p>The first build takes a few minutes and produces an image of roughly 700 MB. Confirm it with <code>docker images</code>. Then point the config at it:</p>
+<pre><code class="language-python">SANDBOX_IMAGE: str = &quot;agent-harness:0.1&quot;
+</code></pre>
+<h3 id="what-to-verify_1">What to verify</h3>
+<ul>
+<li>The agent starts very quickly, because nothing is pulled.</li>
+<li>It lists Python and Node among its tools.</li>
+<li><code>node -e "console.log(1+1)"</code> prints <code>2</code>.</li>
+<li>Asking for the Node version returns the version you installed.</li>
+<li>A fast code search with <code>ripgrep</code> finds the word "agent" in your workspace (for example in <code>AGENTS.md</code>).</li>
+</ul>
+<p>You now have a predictable environment that every session starts from.</p>
+<hr />
+<h2 id="7-step-6-a-web-scraping-task">7. Step 6: A web-scraping task</h2>
+<p>Now exercise everything together: the sandbox class, the custom image and the containerised bash tool.</p>
+<h3 id="the-task">The task</h3>
+<blockquote>
+<p>Scrape the top 20 stories from the Hacker News front page (news.ycombinator.com). For each story capture the title, URL, points and number of comments. Save the results as <code>HN_top20.json</code> in the workspace. If you need any Python libraries, install them.</p>
+</blockquote>
+<p>Naming the site explicitly stops the model from guessing a different address. The task is harder than it looks because promoted rows do not share the layout of ordinary stories.</p>
+<h3 id="setup">Setup</h3>
+<ol>
+<li><strong>Policy.</strong> For a scraping task the reference run allowed interpreters and installers (<code>python</code>, <code>python3</code>, <code>pip</code>, <code>pip3</code>), file viewers (<code>ls cat wc grep find head tail</code>), <code>curl</code> (so the agent can probe the page), small system tools (<code>which echo pwd</code>) and <code>git</code>. It denied <code>rm sudo dd mkfs mv</code>.</li>
+<li><strong>Clean slate.</strong> Delete the old workspace so earlier history and files do not interfere.</li>
+<li><strong>Image.</strong> Confirm your custom image exists. If you are only watching, skip this.</li>
+</ol>
+<h3 id="what-happens">What happens</h3>
+<p>The agent explores the page, installs what it needs (inside the container), writes a scraper, runs it, fixes problems and writes the JSON. There is no progress output yet, so the harness looks quiet while it works. If you watch the workspace folder you can see its working files appear: a scripts folder holding a main scraper plus several intermediate versions (fix, debug, final variants). Run-to-run layouts differ.</p>
+<h3 id="what-you-should-check">What you should check</h3>
+<ul>
+<li><strong><code>HN_top20.json</code> exists</strong> and holds 20 entries.</li>
+<li><strong>Fields are right.</strong> Each has a title, a URL, points and a <em>count</em> of comments (not the comment text).</li>
+<li><strong>Dependencies stayed in the container.</strong> The scraper imports an HTML parsing library that your own Python environment does not have. It resolves only inside the sandbox.</li>
+<li><strong>Output is live data.</strong> The page changes, so your results will differ from anyone else's. If you want dates or other fields, ask for them explicitly.</li>
+</ul>
+<hr />
+<h2 id="8-what-the-sandbox-does-and-does-not-protect">8. What the sandbox does and does not protect</h2>
+<table>
+<thead>
+<tr>
+<th>Concern</th>
+<th>Status after this section</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Packages installed by the agent pollute your Python</td>
+<td><strong>Fixed.</strong> They live in the container and disappear with it.</td>
+</tr>
+<tr>
+<td>Agent runs commands as you, anywhere on your machine</td>
+<td><strong>Largely fixed for bash.</strong> Commands run as a user inside a container and see only the container's file system plus the mounted workspace.</td>
+</tr>
+<tr>
+<td>Environment differs per machine</td>
+<td><strong>Improved.</strong> The image is the same everywhere you build it.</td>
+</tr>
+<tr>
+<td>Resetting between sessions</td>
+<td><strong>Fixed.</strong> Throw the container away.</td>
+</tr>
+<tr>
+<td>Running several sessions at once</td>
+<td><strong>Not solved.</strong> The orphan-sweep design allows one session per machine.</td>
+</tr>
+<tr>
+<td>Anything the agent does to the <strong>workspace</strong></td>
+<td><strong>Not protected.</strong> It is mounted read-write, so a command can modify or delete workspace files, including the workspace's own <code>.git</code>.</td>
+</tr>
+<tr>
+<td>The agent's <strong>network access</strong></td>
+<td><strong>Not restricted in these lessons.</strong> The scraping demo fetched a live site.</td>
+</tr>
+<tr>
+<td>File, git and memory tools</td>
+<td><strong>Unchanged.</strong> They still run on the host, still behind their own path fence.</td>
+</tr>
+<tr>
+<td>Visibility into what the agent is doing</td>
+<td><strong>Still missing.</strong> No logging yet.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="9-final-code-state">9. Final code state</h2>
+<pre><code class="language-text">agent-harness/
+├── requirements.txt            # + docker&gt;=7.0
+└── harness/
+    ├── config.py               # all deploy-time knobs, including sandbox settings
+    ├── agent.py                # starts sandbox, wires it into bash, try/finally teardown
+    ├── prompts/
+    │   └── system.txt          # the system prompt, as plain text
+    ├── sandbox/
+    │   ├── __init__.py
+    │   ├── docker_sandbox.py   # Sandbox: start / execute / stop / orphan cleanup
+    │   └── Dockerfile          # agent image: Python, Node 20, CLI tool belt
+    └── tools/
+        └── bash.py             # policy check, then _sandbox.execute
+</code></pre>
+<p>The final configuration from the scraping lesson:</p>
+<pre><code class="language-python">&quot;&quot;&quot;Runtime configuration for the harness.
+
+All values here are *configuration* — knobs someone using the harness
+would adjust without changing behavior code. Deep behavioral constants
+(e.g., BUDGET_HIT_MESSAGE, AGENTS_MD_TEMPLATE) stay in their behavior
+modules, because they're part of what the harness *is*, not values it
+happens to use.
+
+&quot;&quot;&quot;
+
+# -- Model configuration --
+# The chat completion model the harness calls. Any OpenAI-compatible
+# model ID works (e.g., &quot;gpt-4o-mini&quot;, &quot;kimi-k2.6&quot;).
+MODEL: str = &quot;gpt-4o-mini&quot;
+
+
+# -- ReAct loop bounds --
+# Maximum number of tool-call rounds per user turn. When hit, the harness
+# forces the model to summarize what it did and hand control back to the
+# user. See Lesson 4.4 for the loop's design and behavior.
+STEP_BUDGET: int = 25
+
+
+# -- Tool timeouts (seconds) --
+# Per-command execution timeouts. Longer for bash (covers real work like
+# installs) than for git (should always be fast on a local repo).
+BASH_TIMEOUT: int = 60
+GIT_TIMEOUT: int = 10
+
+
+# -- Bash command policy --
+# Allow-list of permitted commands (matched against the first token of
+# each chain segment). Empty = permissive.
+ALLOW_LIST: set[str] = {
+    # Language interpreters and package managers
+    &quot;python&quot;, &quot;python3&quot;, &quot;pip&quot;, &quot;pip3&quot;,
+    # Basic file inspection
+    &quot;ls&quot;, &quot;cat&quot;, &quot;wc&quot;, &quot;grep&quot;, &quot;find&quot;, &quot;head&quot;, &quot;tail&quot;,
+    # Network tools (the agent may want to probe the URL first)
+    &quot;curl&quot;,
+    # System info
+    &quot;which&quot;, &quot;echo&quot;, &quot;pwd&quot;,
+    # Git — though the agent should prefer the git_* tools first
+    &quot;git&quot;,
+}
+
+# Deny-list of forbidden commands. Empty = no denials.
+# Precedence: deny wins on conflict. See Lesson 4.5.
+DENY_LIST: set[str] = {
+    # Destructive commands with no place in a scraping task
+    &quot;rm&quot;, &quot;sudo&quot;, &quot;dd&quot;, &quot;mkfs&quot;, &quot;mv&quot;,
+}
+
+# -- Sandbox configuration --                                             
+# The Docker image used for the containerized bash tool.          
+# Custom image built from harness/sandbox/Dockerfile — Debian base with
+# Python, Node 20, git, curl, jq, ripgrep, and other common CLIs.
+# Rebuild with: docker build -f harness/sandbox/Dockerfile -t agent-harness:0.1 . 
+SANDBOX_IMAGE: str = &quot;agent-harness:0.1&quot;
+
+# Where the workspace is mounted inside the container. All bash commands
+# see this path as their working directory. Bind-mounted from the host's
+# workspace/ directory, so files written here appear on the host too.
+SANDBOX_WORKSPACE_PATH: str = &quot;/workspace&quot;
+
+# How long to wait for the container to reach &quot;running&quot; state after
+# creation. If Docker takes longer than this, something is wrong
+# (image not pulled yet, daemon slow, etc.) and we fail loudly.
+SANDBOX_STARTUP_TIMEOUT: int = 30
+
+# Prefix for container names. Used to identify our containers when
+# cleaning up orphans from previous sessions on startup.
+SANDBOX_CONTAINER_PREFIX: str = &quot;agent-harness-&quot;
+</code></pre>
+<hr />
+<h2 id="10-design-decisions-and-trade-offs">10. Design decisions and trade-offs</h2>
+<table>
+<thead>
+<tr>
+<th>Decision</th>
+<th>Why</th>
+<th>Trade-off</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Config as a Python module</td>
+<td>No parsing layer, easy to read</td>
+<td>Edited as code; not suited to non-developers</td>
+</tr>
+<tr>
+<td>System prompt in a text file</td>
+<td>Plain content, easy to edit and version</td>
+<td>Needs a path to load; one more file</td>
+</tr>
+<tr>
+<td>Session-scoped container</td>
+<td>Installs persist, one start-up cost</td>
+<td>Commands in a session can affect each other</td>
+</tr>
+<tr>
+<td>Bind-mounted workspace</td>
+<td>Host tools and humans see the same files</td>
+<td>Container commands can modify workspace files and <code>.git</code></td>
+</tr>
+<tr>
+<td>Orphan sweep by name prefix</td>
+<td>Self-heals after crashes</td>
+<td>Kills any other harness container: one session per machine</td>
+</tr>
+<tr>
+<td>Stock image first, custom image second</td>
+<td>Test the mechanism before adding complexity</td>
+<td>Two steps instead of one</td>
+</tr>
+<tr>
+<td>Container's own <code>timeout</code></td>
+<td>The container kills hung work itself</td>
+<td>Timeouts surface as a plain non-zero exit</td>
+</tr>
+<tr>
+<td>Setter function for the sandbox</td>
+<td>Simple wiring across a load-order problem</td>
+<td>Hidden global state; fails at call time if you forget it</td>
+</tr>
+<tr>
+<td>Build the image by hand</td>
+<td>Fast, predictable harness start</td>
+<td>An extra manual step for every new user</td>
+</tr>
+<tr>
+<td>Tool belt chosen up front</td>
+<td>No rebuilds mid-course</td>
+<td>Larger image (about 700 MB)</td>
+</tr>
+<tr>
+<td>Policy lists kept in config</td>
+<td>One place to tune per task</td>
+<td>Defaults of "empty" mean permissive</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="11-hardening-ideas-analysis-beyond-the-reference-code">11. Hardening ideas (analysis beyond the reference code)</h2>
+<blockquote>
+<p>These points are <strong>my own review</strong> of the code and of public documentation. I did not run Docker or the sandbox while preparing them. Test any change in a disposable environment.</p>
+</blockquote>
+<ol>
+<li><strong>Network.</strong> A container with no special network settings can usually reach the internet. If the agent should not, run it with networking disabled or limited to an allow-list. (The course description advertises restricted outbound networks; I did not see that implemented in these lessons.)</li>
+<li><strong>Non-root user.</strong> The base image runs commands as root. Files created through the bind mount may be owned by root on a Linux host. Create and switch to an unprivileged user in the Dockerfile.</li>
+<li><strong>Resource limits.</strong> Nothing caps memory, CPU or process count. A runaway script can starve your machine. Docker lets you set limits when creating the container.</li>
+<li><strong>Read-only or snapshot workspace.</strong> Because the workspace is read-write, a destructive command can wreck it. Commit before risky steps (which your git tools encourage), or mount selected paths read-only.</li>
+<li><strong>Node.js 20 is out of support.</strong> Search results from multiple sources report that Node.js 20 reached end of life on 30 April 2026. The Dockerfile pins version 20, so rebuilding it today installs a runtime that no longer receives security patches. Prefer a currently supported line when you build your own image.</li>
+<li><strong>Supply chain at build time.</strong> The Dockerfile downloads a script and pipes it into a shell, and base image tags and your own <code>0.1</code> tag are mutable. For anything beyond learning, pin images by digest and verify downloads.</li>
+<li><strong>A shell you do not trust inside, a daemon you do outside.</strong> The harness process talks to the Docker daemon, which is itself a powerful interface. Do not expose it to the agent.</li>
+<li><strong>Concurrency design.</strong> To run several sessions, replace the "delete every prefixed container" sweep with something that records which containers belong to live sessions (for example a session label and a heartbeat).</li>
+</ol>
+<hr />
+<h2 id="12-exercises">12. Exercises</h2>
+<ol>
+<li><strong>Pollution audit.</strong> On the host, list your Python packages. Run an agent session that installs a package, then list them again. Repeat after switching to the sandbox. What changed in each case?</li>
+<li><strong>Per-command versus per-session.</strong> Using plain <code>docker run</code> commands, reproduce the "install, then use" failure for a per-command container, then succeed with a long-lived container and <code>docker exec</code>.</li>
+<li><strong>Orphan drill.</strong> Start a session, then kill the Python process hard from another terminal. Run <code>docker ps</code>. Start a new session and show the orphan disappearing. Which line of code did that?</li>
+<li><strong>Break the wiring.</strong> Comment out the call that passes the sandbox to the bash tool. What does the model see? Why is that message better than a crash?</li>
+<li><strong>Quote test.</strong> Write three commands containing single quotes, double quotes and <code>$</code> characters. Predict how the quoting function transforms each, then check by running them in the sandbox.</li>
+<li><strong>Timeout behaviour.</strong> Run a command longer than the timeout. What exit status and text do you see? Rewrite the tool to give the model a clearer message.</li>
+<li><strong>Mount experiment.</strong> Create a file inside the container outside the workspace path. Does it appear on the host? Delete a workspace file from inside the container. What does git report on the host?</li>
+<li><strong>Config audit.</strong> List every constant in the project. Sort them into "belongs in config" and "stays in code" and defend each choice.</li>
+<li><strong>Add a language.</strong> Extend the Dockerfile with a second runtime of your choice. Rebuild, change the image tag, and verify with a one-line program.</li>
+<li><strong>Lock down the network</strong> for one run and observe the scraping task fail. Write the error the agent should see and how the system prompt could prepare it.</li>
+<li><strong>Concurrent sessions.</strong> Design (on paper) a way to run two harness sessions at once without one deleting the other's container.</li>
+<li><strong>Scraper review.</strong> Run the scraping task twice. Compare outputs. Which differences come from the live site and which from the agent's choices?</li>
+</ol>
+<hr />
+<h2 id="13-revision-cards">13. Revision cards</h2>
+<p><strong>Q:</strong> Name the three problems with running agent commands on the host.
+<strong>A:</strong> Pollution of the host environment, limits on concurrency and scale, and lack of replicability across machines.</p>
+<p><strong>Q:</strong> What single cause underlies all three?
+<strong>A:</strong> The environment: the agent modifies a host you cannot predict, and you cannot give each agent its own.</p>
+<p><strong>Q:</strong> List the four properties of a good agent environment.
+<strong>A:</strong> Starts from a known state, is disposable, can be replicated from a definition, and can be spawned many times.</p>
+<p><strong>Q:</strong> What kinds of values go into <code>config.py</code>, and what stays in code?
+<strong>A:</strong> Knobs a deployer tunes (model, budgets, timeouts, lists, sandbox settings) go in config. Values that define behaviour (budget message, memory template, path fence, parser separators) stay in code.</p>
+<p><strong>Q:</strong> Why is the system prompt a text file rather than a Python string?
+<strong>A:</strong> It is content, not code. A text file needs no escaping or interpolation and is easy to edit.</p>
+<p><strong>Q:</strong> Why session-scoped containers rather than one per command?
+<strong>A:</strong> Installs and temporary state must persist across commands in a session, and starting a container for every command is slow.</p>
+<p><strong>Q:</strong> Why bind-mount the workspace?
+<strong>A:</strong> So the host's file and git tools, and you, see the same files the container's bash is using, live.</p>
+<p><strong>Q:</strong> How are orphan containers recognised and removed, and what is the cost?
+<strong>A:</strong> By a name prefix, swept at startup. The cost is that it removes any harness container, so only one session can run per machine.</p>
+<p><strong>Q:</strong> What does <code>command="sleep infinity"</code> accomplish?
+<strong>A:</strong> It gives the container a process that never ends, so it stays running between commands.</p>
+<p><strong>Q:</strong> Why wrap commands in the container's <code>timeout</code> utility?
+<strong>A:</strong> So the container itself kills a hung process, instead of Python abandoning it.</p>
+<p><strong>Q:</strong> How does the bash tool get its sandbox?
+<strong>A:</strong> A module-level variable plus a setter function that the agent calls at startup.</p>
+<p><strong>Q:</strong> When does <code>finally</code> clean up, and when does it not?
+<strong>A:</strong> It runs on normal exit, exceptions and Ctrl-C, but not on hard kills or power loss. The next startup's orphan sweep covers those.</p>
+<p><strong>Q:</strong> Why is <code>docker ps</code> a better check than <code>docker --version</code>?
+<strong>A:</strong> <code>--version</code> proves the program is installed; <code>ps</code> proves the daemon is running.</p>
+<p><strong>Q:</strong> Why build the custom image by hand instead of from the harness?
+<strong>A:</strong> A long blocking build on first run is a poor experience. Build once, then start containers fast.</p>
+<p><strong>Q:</strong> Name two things the sandbox does <em>not</em> protect.
+<strong>A:</strong> The read-write workspace (commands can alter it) and network access (not restricted in these lessons).</p><div class="widget" id="w6"><h3>Interactive lab: sandbox lifecycle and container strategy</h3>
+<p>A small model of the logic in the Sandbox class. It is a teaching simulation, not Docker.</p>
+<div><button id="b1" class="on">Session lifecycle</button><button id="b2">Per-command vs per-session</button></div>
+<div id="s1" style="margin-top:10px">
+<div><button id="l1">Start session</button><button id="l2">Run: pip install pandas</button><button id="l3">Run: write a file</button><button id="l4">Quit normally</button><button id="l5">Hard kill (power loss)</button><button id="l6">Reset</button></div>
+<pre id="lo" style="margin-top:10px;white-space:pre-wrap"></pre><p id="lm"></p></div>
+<div id="s2" style="margin-top:10px;display:none">
+<p>Task: "install pandas, then run a script that imports it". Pick a strategy:</p>
+<div><button id="c1">New container per command</button><button id="c2">One container per session</button></div>
+<pre id="co" style="margin-top:10px;white-space:pre-wrap"></pre></div></div>
+<script>
+(function(){
+const $=id=>document.getElementById(id);
+let S;
+function init(){S={containers:[],host:[],n:0,live:null,msg:"Idle."}}
+function draw(){let o="Containers (docker ps -a, prefix agent-harness-):\n";
+o+=S.containers.length?S.containers.map(c=>"  "+c.name+"  ["+c.state+"]  packages in container: "+(c.pkgs.join(', ')||'none')).join('\n'):"  (none)";
+o+="\n\nHost workspace files (bind mount, shared with container):\n  "+(S.host.length?S.host.join(', '):"(empty)");
+o+="\n\nHost Python packages: unchanged. (That is the point.)";
+$('lo').textContent=o;$('lm').textContent=S.msg}
+$('l1').onclick=()=>{if(S.live){S.msg='A session is already running.';draw();return}
+const orphans=S.containers.length;S.containers=[];S.n++;const name='agent-harness-'+Math.random().toString(16).slice(2,10);
+S.live={name,state:'running',pkgs:[]};S.containers.push(S.live);
+S.msg='start(): removed '+orphans+' orphan(s) with the prefix, created '+name+' and bind-mounted the workspace.';draw()};
+$('l2').onclick=()=>{if(!S.live){S.msg='No running container: bash would return "Sandbox not initialized".';draw();return}
+if(!S.live.pkgs.includes('pandas'))S.live.pkgs.push('pandas');S.msg='Installed inside the container only. Persists for the rest of this session.';draw()};
+$('l3').onclick=()=>{if(!S.live){S.msg='No running container.';draw();return}
+if(!S.host.includes('notes.txt'))S.host.push('notes.txt');S.msg='File written through the bind mount: visible on the host immediately.';draw()};
+$('l4').onclick=()=>{if(!S.live){S.msg='Nothing to stop.';draw();return}
+S.containers=S.containers.filter(c=>c!==S.live);S.live=null;S.msg='finally block ran: container stopped (5 s grace) and removed. Workspace files stay.';draw()};
+$('l5').onclick=()=>{if(!S.live){S.msg='Nothing running.';draw();return}
+S.live.state='orphan (python process died)';S.live=null;S.msg='finally did NOT run. The container lingers until the next start() sweeps it.';draw()};
+$('l6').onclick=()=>{init();draw()};
+const out={c1:"[container A] pip install pandas -> OK\n[container A] destroyed, pandas lost\n[container B] python script.py -> ModuleNotFoundError: pandas\n\nResult: FAIL. Every command also pays container start-up time.",
+c2:"[session container] pip install pandas -> OK\n[session container] python script.py -> OK (pandas still installed)\n\nResult: works. Trade-off: commands within one session can affect each other, which is normal for a developer shell."};
+$('c1').onclick=()=>{$('co').textContent=out.c1};$('c2').onclick=()=>{$('co').textContent=out.c2};$('co').textContent="Choose a strategy.";
+function tab(n){$('s1').style.display=n==1?'block':'none';$('s2').style.display=n==2?'block':'none';$('b1').className=n==1?'on':'';$('b2').className=n==2?'on':''}
+$('b1').onclick=()=>tab(1);$('b2').onclick=()=>tab(2);init();draw();
+})();
+</script>
+</main>
+<script type="module">import m from "https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.esm.min.mjs";m.initialize({startOnLoad:false,theme:matchMedia('(prefers-color-scheme: dark)').matches?'dark':'default'});await m.run({querySelector:'.mermaid'});</script>
+</body></html>

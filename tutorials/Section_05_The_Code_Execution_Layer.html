@@ -1,0 +1,923 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Section 5: The Code Execution Layer</title>
+<style>
+:root{--bg:#fafaf7;--fg:#1f2328;--mut:#59636e;--acc:#c2410c;--card:#fff;--bd:#e5e2d9}
+@media(prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e6e6e6;--mut:#9aa4af;--acc:#fb923c;--card:#1e2126;--bd:#2f343b}}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.65 system-ui,-apple-system,Segoe UI,sans-serif}
+main{max-width:860px;margin:0 auto;padding:40px 22px 80px}
+h1{font-size:2rem;border-bottom:3px solid var(--acc);padding-bottom:.4rem}h2{margin-top:2.4rem;border-bottom:1px solid var(--bd);padding-bottom:.3rem}h3{color:var(--acc)}
+table{border-collapse:collapse;width:100%;margin:1rem 0;font-size:.93rem}th,td{border:1px solid var(--bd);padding:8px 10px;text-align:left;vertical-align:top}th{background:var(--card)}
+blockquote{border-left:4px solid var(--acc);margin:1rem 0;padding:.2rem 1rem;background:var(--card);color:var(--mut)}
+code{background:var(--card);padding:1px 5px;border-radius:4px;border:1px solid var(--bd)}pre{background:var(--card);padding:14px;border-radius:8px;overflow:auto;border:1px solid var(--bd)}
+.mermaid{background:var(--card);text-align:center}
+.widget{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:16px;margin:1.5rem 0}
+.widget button{margin:3px;padding:7px 12px;border-radius:8px;border:1px solid var(--bd);background:var(--bg);color:var(--fg);cursor:pointer;font:inherit}
+.widget button.on{background:var(--acc);color:#fff;border-color:var(--acc)}
+</style></head><body><main><h1 id="section-5-the-code-execution-layer">Section 5: The Code Execution Layer</h1>
+<p>So far your agent can read, write and version files. It still cannot <em>do</em> anything with them. In this section you give it a shell, teach it to keep working until a task is finished, and put a first safety gate in front of that shell. By the end, one sentence from you ("compute statistics from this CSV and save them") turns into a complete write, install, run, verify cycle with no hand-holding.</p>
+<p>By the end you will be able to:
+- explain why adding one tool per gap never ends, and what to do instead
+- argue for a small set of general tools over many specific ones (and know when the opposite is right)
+- define a meta-tool and explain runtime tool synthesis
+- build a <code>bash</code> tool and justify each design choice (shell mode, timeout, output format, exit markers)
+- replace the single-round tool handling with a ReAct loop that has a step budget and a graceful stop
+- write an allow-list and deny-list policy, state its precedence rule, and list honestly what it cannot stop
+- run an end-to-end data task and check its output yourself</p>
+<h2 id="contents">Contents</h2>
+<ol>
+<li><a href="#1-the-problem-with-pre-designed-tools">The problem with pre-designed tools</a></li>
+<li><a href="#2-two-ways-out-many-tools-or-few-primitives">Two ways out: many tools or few primitives</a></li>
+<li><a href="#3-code-as-a-meta-tool">Code as a meta-tool</a></li>
+<li><a href="#4-step-1-build-the-bash-tool">Step 1: Build the bash tool</a></li>
+<li><a href="#5-step-2-build-the-react-loop">Step 2: Build the ReAct loop</a></li>
+<li><a href="#6-step-3-add-an-allow-list-and-deny-list">Step 3: Add an allow-list and deny-list</a></li>
+<li><a href="#7-step-4-a-complete-data-task">Step 4: A complete data task</a></li>
+<li><a href="#8-what-is-still-unsolved">What is still unsolved</a></li>
+<li><a href="#9-final-code-state">Final code state</a></li>
+<li><a href="#10-design-decisions-and-trade-offs">Design decisions and trade-offs</a></li>
+<li><a href="#11-hardening-ideas-analysis-beyond-the-reference-code">Hardening ideas (analysis beyond the reference code)</a></li>
+<li><a href="#12-exercises">Exercises</a></li>
+<li><a href="#13-revision-cards">Revision cards</a></li>
+</ol>
+<blockquote>
+<p><strong>Code provenance.</strong> Every code block is copied verbatim from the reference repository's per-lesson branches. Explanations, tables, labelled analysis and exercises are original. Points marked "my analysis" come from reading the code, not from running it against a model.</p>
+</blockquote>
+<hr />
+<h2 id="1-the-problem-with-pre-designed-tools">1. The problem with pre-designed tools</h2>
+<p>You now have five file tools and six git tools. They cover what you thought of in advance. Real requests do not stay inside that list.</p>
+<table>
+<thead>
+<tr>
+<th>What the user asks</th>
+<th>What the agent can do today</th>
+<th>What a shell would do</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>How many lines are in <code>notes/git-origins.md</code>?</td>
+<td>Read the whole file into context and count by eye</td>
+<td><code>wc -l</code></td>
+</tr>
+<tr>
+<td>Which files mention a given word?</td>
+<td>List the folder, read every file, scan each one</td>
+<td><code>grep -r</code></td>
+</tr>
+<tr>
+<td>What Python version is installed?</td>
+<td>Guess</td>
+<td><code>python --version</code></td>
+</tr>
+<tr>
+<td>Fetch a page from the web</td>
+<td>Nothing: no network tool</td>
+<td><code>curl</code></td>
+</tr>
+<tr>
+<td>Run the script you just wrote and show the output</td>
+<td>Nothing: the file just sits there</td>
+<td><code>python script.py</code></td>
+</tr>
+</tbody>
+</table>
+<p>The last row is the serious one. A coding assistant that cannot run what it writes cannot check its own work.</p>
+<h3 id="the-tempting-fix-and-why-it-fails">The tempting fix, and why it fails</h3>
+<p>The obvious move is to add a tool per gap: <code>count_lines</code>, <code>grep</code>, <code>check_python</code>, <code>fetch_url</code>, <code>run_script</code>, then <code>unzip</code>, <code>json_to_csv</code>, <code>compile_typescript</code>... Each one solves one request and exposes the next. You are on a treadmill that never ends.</p>
+<p>It also has a second cost. Every tool you register sends its schema to the model on every call. A long tool list spends context you will want for the actual work, and a long menu makes it harder for the model to choose well.</p>
+<hr />
+<h2 id="2-two-ways-out-many-tools-or-few-primitives">2. Two ways out: many tools or few primitives</h2>
+<p>Production agents solve this in two different ways, and both ship successfully.</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th><strong>Many specific tools</strong></th>
+<th><strong>Few general primitives</strong></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Example</td>
+<td>An IDE-integrated agent with code indexing, semantic search, symbol lookup and file editing, <strong>plus</strong> terminal access</td>
+<td>A terminal coding agent with a handful of tools such as read, edit, search and <strong>bash</strong></td>
+</tr>
+<tr>
+<td>Strength</td>
+<td><strong>Precision.</strong> Each tool is tuned for a workflow you saw users repeat</td>
+<td><strong>Completeness.</strong> The ceiling is the ceiling of the shell, which is very high</td>
+</tr>
+<tr>
+<td>Weakness</td>
+<td>The ceiling keeps rising as users find new needs. Even this camp adds a shell as an escape hatch</td>
+<td>The agent must work out each workflow itself instead of calling a ready-made one</td>
+</tr>
+<tr>
+<td>Choose it when</td>
+<td>Your product has a known, repeated set of workflows or must be tightly controlled</td>
+<td>You need broad autonomy, as a general coding agent does</td>
+</tr>
+</tbody>
+</table>
+<p>This course takes the second route because you are building a general coding agent. If your own product is narrow or conservative, bespoke tools with a tightly limited shell can be the better design. Neither is "correct" in the abstract.</p>
+<hr />
+<h2 id="3-code-as-a-meta-tool">3. Code as a meta-tool</h2>
+<p>A <strong>meta-tool</strong> is a tool that lets the agent <em>build other tools at runtime</em>. The agent needs a capability it was not given, writes a small piece of code that provides it, runs it, uses the result, and throws it away. Nothing is saved or registered.</p>
+<p>This changes the design question. Stop asking "which tools should the agent have?" (the answer is an endless list). Ask instead: <strong>what is the smallest set of general primitives from which the agent can construct anything it needs?</strong></p>
+<h3 id="why-bash-is-the-strongest-candidate">Why bash is the strongest candidate</h3>
+<p>Other meta-tools exist, such as a Python runner or a runner for any language. Bash still wins for five reasons.</p>
+<table>
+<thead>
+<tr>
+<th>Reason</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Universal</strong></td>
+<td>Every Unix-like environment has a shell: laptops, Linux VMs, containers, CI runners</td>
+</tr>
+<tr>
+<td><strong>Free access to installed tools</strong></td>
+<td><code>grep</code>, <code>find</code>, <code>curl</code>, <code>awk</code>, <code>sed</code>, <code>sort</code>, <code>uniq</code>, <code>wc</code>, <code>tar</code> and anything installed later, built and hardened over decades</td>
+</tr>
+<tr>
+<td><strong>Access to every language</strong></td>
+<td>If an interpreter is installed, bash can run it. A Python-only runner is a strict subset of that</td>
+</tr>
+<tr>
+<td><strong>Composable</strong></td>
+<td>Pipes, redirects, command substitution, chaining and background jobs turn small tools into big operations</td>
+</tr>
+<tr>
+<td><strong>Models already speak it</strong></td>
+<td>They have seen enormous amounts of shell in tutorials, manuals, answers and CI files, so you add no new syntax to teach</td>
+</tr>
+</tbody>
+</table>
+<h3 id="runtime-tool-synthesis-a-worked-example">Runtime tool synthesis: a worked example</h3>
+<p>Request: <em>"How many times is the word 'Linus' mentioned across all my notes files?"</em></p>
+<p><strong>Without a shell</strong> the agent has to:
+1. list the notes folder
+2. read file one and count
+3. read file two and count
+4. read file three and count
+5. add the counts</p>
+<p>That is many round trips, all file contents land in the context, and the counting itself is unreliable because a model counts the way a tired person counts a stack of notes. (Models often write a script for counting precisely because they cannot trust themselves.)</p>
+<p><strong>With a shell</strong> the agent recognises that a per-file count already exists as a standard tool, chains it with a summing step, runs one line, and gets one number. The tool it needed was never in the registry and never will be. It built it from primitives at the moment it was needed.</p>
+<pre class="mermaid">flowchart LR
+    A[User request] --&gt; B{Tool for this?}
+    B -- yes --&gt; C[Call the predefined tool]
+    B -- no --&gt; D[Compose a shell command]
+    D --&gt; E[bash runs it]
+    E --&gt; F[Observe output or error]
+    F --&gt; G{Done?}
+    G -- no --&gt; D
+    G -- yes --&gt; H[Answer]
+    C --&gt; H
+</pre>
+
+<h3 id="what-changes-once-the-agent-has-a-shell">What changes once the agent has a shell</h3>
+<ol>
+<li><strong>It starts exploring.</strong> It can write a script, run it, read the output and fix the bugs. (The <em>repeating</em> part needs the loop in Step 2. The shell only supplies the means.)</li>
+<li><strong>Failure becomes visible.</strong> "No such file", an error stream and an exit code come back as data, so a bad attempt turns into feedback instead of a confident wrong answer.</li>
+<li><strong>The feedback loop can close:</strong> act, observe, reason, act again.</li>
+</ol>
+<hr />
+<h2 id="4-step-1-build-the-bash-tool">4. Step 1: Build the bash tool</h2>
+<h3 id="design-decisions-first">Design decisions first</h3>
+<table>
+<thead>
+<tr>
+<th>Decision</th>
+<th>Choice</th>
+<th>Reason</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>How to run the string</td>
+<td><code>subprocess.run(command, shell=True)</code></td>
+<td>Pipes, redirects and chaining only work if a shell interprets the string. The git tool used an argument list, which deliberately gave no shell.</td>
+</tr>
+<tr>
+<td>Where it runs</td>
+<td><code>cwd=WORKSPACE</code></td>
+<td>Same scoping idea as before. <strong>Careful:</strong> this pins the <em>starting directory only</em>. It does not stop a command from naming a path elsewhere. Section 6 and Section 11 return to this.</td>
+</tr>
+<tr>
+<td>Timeout</td>
+<td>60 seconds</td>
+<td>Longer than git's 10 because installs, downloads and real computation legitimately take 30 seconds or more</td>
+</tr>
+<tr>
+<td>Output</td>
+<td>stdout first, stderr appended after a marker when both exist</td>
+<td>Commands often print useful text on both streams</td>
+</tr>
+<tr>
+<td>Failures</td>
+<td>Prefix <code>[bash exit N]</code></td>
+<td>Brackets mark text written by the <em>harness</em>, not by the shell, and make failure obvious at a glance</td>
+</tr>
+<tr>
+<td>Tool name</td>
+<td><code>bash</code></td>
+<td>Matches how the model already thinks about shell commands</td>
+</tr>
+</tbody>
+</table>
+<h3 id="the-code">The code</h3>
+<pre><code class="language-python">&quot;&quot;&quot;Bash tool: the meta-tool that gives the agent access to the shell.
+&quot;&quot;&quot;
+
+import subprocess
+from harness.tools.filesystem import WORKSPACE
+from harness.tools.registry import tool
+
+
+# Per-command timeout. Longer than git's 10s because bash covers real
+# work (installs, network calls, running scripts) that legitimately
+# takes 30-60 seconds.
+BASH_TIMEOUT = 60
+
+
+def _combine_output(stdout: str, stderr: str) -&gt; str:
+    &quot;&quot;&quot;Combine stdout and stderr into a single string for the model.
+
+    stdout comes first (usually the primary output). stderr is appended
+    when non-empty with a marker so the model can tell them apart without
+    us structuring the return as a dict.
+    &quot;&quot;&quot;
+    # Step 1: normalize whitespace on both streams.
+    stdout = stdout.strip()
+    stderr = stderr.strip()
+
+    # Step 2: return only what's non-empty; add a marker between them
+    # so the model can distinguish output stream from error stream.
+    if stdout and stderr:
+        return f&quot;{stdout}\n--- stderr ---\n{stderr}&quot;
+    return stdout or stderr
+
+
+@tool
+def bash(command: str) -&gt; str:
+    &quot;&quot;&quot;Execute a bash command in the workspace and return its combined output.
+
+    The command runs with the workspace as the working directory. Full shell
+    interpretation is applied — pipes, redirects, variable expansion, and
+    command chaining all work as they would at a real terminal.
+
+    Use bash for anything the filesystem or git tools don't cover: running
+    scripts, invoking system utilities (grep, find, curl, wc, sort),
+    installing packages (pip install ...), or executing code the agent has
+    written to a file (python script.py, node script.js).
+
+    Returns stdout followed by stderr (when non-empty). Exit codes other
+    than 0 are surfaced with a [bash exit N] prefix so the model can
+    recognize failures and recover.
+    &quot;&quot;&quot;
+    try:
+        # Step 1: run the command with the workspace as the working directory.
+        result = subprocess.run(
+            command,
+            shell=True,
+            cwd=WORKSPACE,
+            capture_output=True,
+            text=True,
+            timeout=BASH_TIMEOUT,
+            check=False,  # non-zero exits are surfaced as text, not raised
+        )
+    except subprocess.TimeoutExpired:
+        # Step 2a: on timeout, tell the model explicitly what happened and
+        # what its next move should be.
+        return (
+            f&quot;[bash timeout after {BASH_TIMEOUT}s] Command was killed. &quot;
+            f&quot;If this was expected to take longer, consider running it &quot;
+            f&quot;in pieces or breaking the work up.&quot;
+        )
+
+    # Step 2b: assemble the output the model will see.
+    output = _combine_output(result.stdout, result.stderr) or &quot;(no output)&quot;
+
+    # Step 3: prepend a failure marker on non-zero exit, so the model
+    # can see success/failure at a glance without parsing exit codes.
+    if result.returncode != 0:
+        return f&quot;[bash exit {result.returncode}] {output}&quot;
+
+    return output
+</code></pre>
+<h3 id="walkthrough">Walkthrough</h3>
+<ul>
+<li><strong><code>_combine_output</code></strong> returns stdout, stderr, or both joined by a <code>--- stderr ---</code> line. If both are empty the tool reports <code>(no output)</code> so the model is never handed a blank string.</li>
+<li><strong>The docstring is a usage guide.</strong> It tells the model what bash is for and how failures are reported. Remember: tool docstrings are prompts.</li>
+<li><strong>Timeouts are reported, not raised.</strong> The message tells the model what happened and suggests splitting the work.</li>
+<li><strong><code>check=False</code></strong> keeps non-zero exits as data.</li>
+</ul>
+<h3 id="register-it-and-tell-the-model-about-it">Register it and tell the model about it</h3>
+<p>Two small edits connect the tool.</p>
+<pre><code class="language-python"># Re-export the registry for convenient `from harness.tools import registry`.
+from harness.tools.registry import registry
+
+# Import each tool module for its side effects (the @tool decorators run on import).
+# Add a new tool category? Add its import here.
+from harness.tools import filesystem  # noqa: F401 — imported for side effects
+
+from harness.tools import git  # noqa: F401
+
+from harness.tools import bash # noqa: F401
+</code></pre>
+<p>Then add a section to the system prompt:</p>
+<pre><code class="language-text">You have one more tool: `bash`. It executes shell commands in the           
+workspace with full shell interpretation — pipes, redirects, and command
+chaining all work. Use bash for anything the specific tools above don't
+cover: running scripts (python foo.py, node foo.js), invoking system
+utilities (grep, find, curl, wc, sort, awk), installing packages
+(pip install ...), or exploring the environment (ls, pwd, which python).
+
+Prefer the specific tools when they apply. If the task is to read a
+file, use `read`, not `bash(&quot;cat file.md&quot;)`. If the task is to commit,
+use `git_commit`, not `bash(&quot;git commit ...&quot;)`. The specific tools are
+safer, faster, and clearer to trace. Reach for `bash` when the specific
+tools don't cover what you need — which is often, because software work
+is varied.
+
+Bash commands see the workspace as their working directory. `cd` inside
+a bash command does not persist to the next tool call; each bash
+invocation starts fresh from the workspace root.
+</code></pre>
+<p>Three instructions in that text matter:
+1. <strong>Prefer the specific tools</strong> when they apply (use <code>read</code>, not <code>cat</code>; use <code>git_commit</code>, not <code>git commit</code>). They are safer, faster and clearer to trace.
+2. <strong>Reach for bash when they do not cover the task</strong>, which is often.
+3. <strong><code>cd</code> does not persist.</strong> Each call starts at the workspace root, so state does not carry between calls.</p>
+<h3 id="what-to-try-single-round-loop-before-step-2">What to try (single-round loop, before Step 2)</h3>
+<ol>
+<li><code>run ls and tell me what is in the workspace</code> (there is no <code>ls</code> tool, so bash must be used)</li>
+<li><code>what Python version does this system have?</code></li>
+<li><code>write grit.py that prints "hello from bash", then read it back to me</code></li>
+</ol>
+<p>In the reference run the third request wrote the file and then stopped, because the loop still allowed only one round of tool use. Asking <code>run it</code> in a second message worked. The agent chose the right tool each time: <code>write</code> for writing, <code>bash</code> for running. That is the prefer-specific-tools rule working. The remaining problem is that <em>you</em> are driving the act-observe cycle. Step 2 fixes that.</p>
+<hr />
+<h2 id="5-step-2-build-the-react-loop">5. Step 2: Build the ReAct loop</h2>
+<p><strong>ReAct</strong> means <em>reason, act, observe, repeat</em>. In harness terms: call the model, run whatever tools it asks for, feed the results back, and call the model again, until it answers in text.</p>
+<h3 id="two-new-constants">Two new constants</h3>
+<pre><code class="language-python"># Maximum number of tool-call rounds per user turn. When hit, the harness
+# forces the model to summarize what it did and hand control back to the
+# user, instead of letting the loop run indefinitely.
+STEP_BUDGET = 25
+
+# The synthetic system message injected when the step budget is exceeded.
+# It tells the model why it's being asked to stop and what shape its
+# response should take.
+BUDGET_HIT_MESSAGE = &quot;&quot;&quot;\
+You've reached the step budget for this turn (25 tool calls). Do not make
+any more tool calls. Instead, respond directly to the user with:
+
+1. What you accomplished in this turn.
+2. What remains to be done.
+3. What the user should ask next to continue the work.
+
+Your response will be the final message for this turn. The user will
+reply to it and you can continue from there.
+&quot;&quot;&quot;
+</code></pre>
+<ul>
+<li><strong><code>STEP_BUDGET</code></strong> caps how many tool rounds one user message may trigger. Without a cap, a confused agent could loop forever and run up your bill. Tune it to your project.</li>
+<li><strong><code>BUDGET_HIT_MESSAGE</code></strong> is a <em>synthetic system message</em> the harness injects when the cap is reached. It tells the model to stop calling tools and write a handover: what was done, what is left, and what you should ask next. The turn ends in a useful state instead of a crash. (Your conversation can carry several system messages, as you saw with <code>AGENTS.md</code>.) The "25" is hard-coded in the message text. In your own version, build the string from the constant.</li>
+</ul>
+<h3 id="the-new-dispatch-loop">The new dispatch loop</h3>
+<pre><code class="language-python">        # 3. Append the user's message to the history
+        messages.append({&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: user_input})
+
+        # Full ReAct dispatch loop — replaces the single-round dispatch   
+        step_count = 0
+        while True:
+            response = client.chat.completions.create(
+                model=MODEL,
+                messages=messages,
+                tools=registry.get_schemas(),
+            )
+            message = response.choices[0].message
+
+            if not message.tool_calls:
+                break
+
+            if step_count &gt;= STEP_BUDGET:
+                messages.append({&quot;role&quot;: &quot;system&quot;, &quot;content&quot;: BUDGET_HIT_MESSAGE})
+                response = client.chat.completions.create(
+                    model=MODEL,
+                    messages=messages,
+                    tools=registry.get_schemas(),
+                    tool_choice=&quot;none&quot;,
+                )
+                message = response.choices[0].message
+                break
+
+            messages.append(message)
+
+            for call in message.tool_calls:
+                arguments = json.loads(call.function.arguments)
+                result = registry.dispatch(call.function.name, arguments)
+                messages.append({
+                    &quot;role&quot;: &quot;tool&quot;,
+                    &quot;tool_call_id&quot;: call.id,
+                    &quot;content&quot;: result,
+                })
+
+            step_count += 1
+
+        # After the loop: `message.content` should have real text. If it
+        # doesn't, something unexpected happened (rare API edge case or a
+        # bug in the loop termination logic). Raise loudly rather than
+        # silently substituting a placeholder — silent fallbacks hide real
+        # problems and were exactly the 3.3 None-content workaround we're
+        # now removing.
+        if not message.content:
+            raise RuntimeError(
+                &quot;Loop terminated but message.content is empty. &quot;
+                &quot;This shouldn't happen — check the API response and the &quot;
+                &quot;termination logic.&quot;
+            )
+
+        assistant_text = message.content
+        messages.append({&quot;role&quot;: &quot;assistant&quot;, &quot;content&quot;: assistant_text})
+
+        print(f&quot;\nagent &gt; {assistant_text}\n&quot;)
+</code></pre>
+<h3 id="how-it-works">How it works</h3>
+<ol>
+<li>Append your message, set <code>step_count = 0</code>, and start an inner <code>while True</code>.</li>
+<li>Call the model with the full history and the tool schemas (now including <code>bash</code>).</li>
+<li><strong>No tool calls?</strong> The model has a text answer. Break out.</li>
+<li><strong>Budget reached?</strong> Inject the handover message and call the model one last time with <code>tool_choice="none"</code>, which forbids tool calls. Break out.</li>
+<li>Otherwise append the assistant's tool-call message, run every requested tool, append each result, add one to <code>step_count</code>, and loop.</li>
+</ol>
+<p>There are exactly two ways out: a text reply or the budget. The <em>outer</em> loop is still your chat session. The <em>inner</em> loop is the ReAct cycle.</p>
+<pre class="mermaid">flowchart TD
+    U[User message] --&gt; C[Call model with history + tools]
+    C --&gt; T{Tool calls?}
+    T -- no --&gt; A[Text answer, end of turn]
+    T -- yes --&gt; B{step_count &gt;= budget?}
+    B -- yes --&gt; H[Inject handover message, call with tool_choice none] --&gt; A
+    B -- no --&gt; R[Run each tool, append results, step_count + 1] --&gt; C
+</pre>
+
+<h3 id="fail-loudly-not-quietly">Fail loudly, not quietly</h3>
+<p>The old "(no text response — used tools only)" placeholder is gone. In its place:</p>
+<ul>
+<li>After the loop, if <code>message.content</code> is empty, the code <strong>raises <code>RuntimeError</code></strong>.</li>
+<li>Reasoning: an empty final answer should now be impossible. If it happens, something real is wrong (an unusual API response, a bug in your loop logic, or exhausted credits), and hiding that behind a friendly placeholder would only delay the discovery. A silent fallback hides real problems.</li>
+</ul>
+<h3 id="what-you-should-see">What you should see</h3>
+<p>In the reference run, requests that used to fail now completed in one turn:</p>
+<table>
+<thead>
+<tr>
+<th>Request</th>
+<th>Result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>"Which Python packages on this system could help with JSON?"</td>
+<td>One turn: the agent inspected the system and reported. Note that bash sees the <strong>system</strong> Python, not just your project.</td>
+</tr>
+<tr>
+<td>"Write <code>fib.py</code> printing the first 10 Fibonacci numbers, run it, show the output"</td>
+<td>One turn: write, run, reply</td>
+</tr>
+<tr>
+<td>"Write a script reading <code>config.json</code> and printing its keys, then run it" (the file does not exist)</td>
+<td>The agent <strong>stopped and asked</strong> whether to create a sample file. You said yes and it finished.</td>
+</tr>
+<tr>
+<td>"Set up a small Python project in a <code>hello-world</code> folder with <code>pyproject.toml</code>, a source folder and a module, run it to verify, and commit"</td>
+<td>One turn using file tools, bash and git together</td>
+</tr>
+</tbody>
+</table>
+<p>The third row shows the right reason for a ReAct agent to pause: it needs information only you can give. It does not pause just because a step finished.</p>
+<blockquote>
+<p><strong>Silent while it works.</strong> There is no logging yet, so a long task looks frozen until the final reply. Observability arrives in a later section.</p>
+</blockquote>
+<hr />
+<h2 id="6-step-3-add-an-allow-list-and-deny-list">6. Step 3: Add an allow-list and deny-list</h2>
+<p>You have given an AI a shell. That is powerful and dangerous. This step adds a first gate in front of it.</p>
+<h3 id="the-policy-model">The policy model</h3>
+<table>
+<thead>
+<tr>
+<th>List</th>
+<th>Meaning when empty</th>
+<th>Meaning when filled</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Allow-list</strong></td>
+<td>Permissive: anything not denied may run</td>
+<td>Only the listed commands may run</td>
+</tr>
+<tr>
+<td><strong>Deny-list</strong></td>
+<td>Nothing is denied</td>
+<td>Listed commands are blocked, even if also allowed</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Precedence: deny wins.</strong> If a command is on both lists it is rejected. This "fail closed" rule mirrors cloud permission systems, network firewalls and Linux security modules: when two rules disagree, the safer answer prevails.</p>
+<p><strong>Matching.</strong> The check looks at the <strong>first word of every chained segment</strong>. A command like <code>ls &amp;&amp; rm -rf notes</code> is split on <code>&amp;&amp;</code>, <code>||</code>, <code>;</code> and <code>|</code>, so <code>rm</code> is inspected even though <code>ls</code> came first.</p>
+<h3 id="the-code_1">The code</h3>
+<pre><code class="language-python"># Allow-list of permitted commands (matched against the first token of
+# each chain segment). Empty = permissive: any command not on the
+# deny-list is allowed. Populate this to lock the agent down to a known
+# set of tools.
+ALLOW_LIST: set[str] = {
+    # Language interpreters and package managers
+    &quot;python&quot;, &quot;python3&quot;, &quot;pip&quot;, &quot;pip3&quot;,
+    # Basic file inspection tools the agent may want for exploration
+    &quot;ls&quot;, &quot;cat&quot;, &quot;wc&quot;, &quot;grep&quot;, &quot;find&quot;, &quot;head&quot;, &quot;tail&quot;,
+    # System info tools
+    &quot;which&quot;, &quot;echo&quot;, &quot;pwd&quot;,
+    # Git — though the agent should prefer the git_* tools first
+    &quot;git&quot;,
+}
+
+
+# Deny-list of forbidden commands (matched against the first token of
+# each chain segment). Empty = no denials. Populate this to block
+# specific dangerous commands even in an otherwise-permissive setup.
+#
+# Precedence: DENY_LIST wins on conflict. If a command is on both lists,
+# it is rejected. This &quot;fail closed&quot; behavior matches production security
+# policy standards (AWS IAM, firewalls, SELinux, etc.).
+DENY_LIST: set[str] = {
+    # Destructive commands with no place in a data-processing task
+    &quot;rm&quot;, &quot;sudo&quot;, &quot;dd&quot;, &quot;mkfs&quot;, &quot;mv&quot;,
+}
+
+# Characters that separate chained commands in bash. We check the first
+# token of every segment, so `pip install foo &amp;&amp; rm -rf /` gets both
+# `pip` and `rm` checked, not just `pip`.
+_CHAIN_SEPARATORS = (&quot;&amp;&amp;&quot;, &quot;||&quot;, &quot;;&quot;, &quot;|&quot;)
+
+def _first_token(segment: str) -&gt; str:
+    &quot;&quot;&quot;Return the first whitespace-separated token of a command segment.&quot;&quot;&quot;
+    segment = segment.strip()
+    if not segment:
+        return &quot;&quot;
+    return segment.split()[0]
+
+
+def _segments(command: str) -&gt; list[str]:
+    &quot;&quot;&quot;Split a shell command on chain separators into its segments.
+
+    This is a first-token-checker helper, not a full shell parser. It
+    won't catch every edge case (backticks, $(...), complex quoting)
+    but it handles the common chain patterns.
+    &quot;&quot;&quot;
+    segments = [command]
+    for sep in _CHAIN_SEPARATORS:
+        segments = [
+            piece
+            for seg in segments
+            for piece in seg.split(sep)
+        ]
+    return segments
+
+def _check_policy(command: str) -&gt; str | None:
+    &quot;&quot;&quot;Check the command against the allow-list and deny-list.
+
+    Returns None if the command is permitted, or an error string if not.
+    Deny-list wins on conflict — a command on both lists is rejected.
+    &quot;&quot;&quot;
+    # Step 1: extract the first token from every chain segment.
+    tokens = [_first_token(s) for s in _segments(command)]
+    tokens = [t for t in tokens if t]  # drop empty segments
+
+    # Step 2: deny-list check first (deny wins).
+    if DENY_LIST:
+        for token in tokens:
+            if token in DENY_LIST:
+                return (
+                    f&quot;[policy] '{token}' is on the deny-list — refusing to run.&quot;
+                )
+
+    # Step 3: allow-list check (empty = permissive, so skip when empty).
+    if ALLOW_LIST:
+        for token in tokens:
+            if token not in ALLOW_LIST:
+                return (
+                    f&quot;[policy] '{token}' is not on the allow-list — &quot;
+                    f&quot;refusing to run. Allow-list currently permits: &quot;
+                    f&quot;{', '.join(sorted(ALLOW_LIST))}.&quot;
+                )
+
+    return None
+
+</code></pre>
+<blockquote>
+<p><strong>About the list values.</strong> These are the values from the final lesson branch (the data-task setup). The earlier lesson branch holds deliberately contradictory demo values (<code>pip</code> on both lists) used to prove the precedence rule. Do not copy either blindly: write the lists that fit <em>your</em> task.</p>
+</blockquote>
+<h3 id="using-it-inside-the-tool">Using it inside the tool</h3>
+<pre><code class="language-python">    # Policy check before touching subprocess. Fast rejection — 
+    # no shell invoked, no side effects, just the error string returned
+    # to the model so it can construct a different command.
+    policy_error = _check_policy(command)
+    if policy_error:
+        return policy_error
+</code></pre>
+<p>The policy runs <strong>before</strong> any subprocess starts. A refused command has no side effects, and the model receives a short bracketed message so it can try something else. The <code>[policy]</code> prefix follows the same convention as <code>[bash exit N]</code>: it tells the model this text came from the harness.</p>
+<h3 id="test-it-three-ways">Test it three ways</h3>
+<ol>
+<li><strong>Deny-list.</strong> Block <code>dd</code> and ask the agent to test disk write speed with it. It refuses and tells you to run it yourself.</li>
+<li><strong>Allow-list.</strong> Allow only a few commands (Python and some file viewers) and ask it to install a package. <code>pip</code> is not allowed, so it refuses. Asking for the Python version still works.</li>
+<li><strong>Conflict.</strong> Put <code>pip</code> on both lists and ask for the install again. It is refused, which proves deny wins.</li>
+</ol>
+<h3 id="try-it">Try it</h3>
+<p>The first lab at the bottom of this page runs the same splitting logic in your browser. Edit the lists and the command, then try the last two presets.</p>
+<h3 id="what-this-policy-is-and-is-not">What this policy is, and is not</h3>
+<p>This is a <strong>speed bump for honest mistakes and a clear policy surface</strong>. It is not a security boundary. The code itself says it is "a first-token-checker helper, not a full shell parser" and the course defers real containment to the sandbox section. Section 11 lists specific ways around it that you should understand before trusting any command filter.</p>
+<hr />
+<h2 id="7-step-4-a-complete-data-task">7. Step 4: A complete data task</h2>
+<p>Now run everything together: file tools, bash, ReAct, policy and git.</p>
+<h3 id="setup">Setup</h3>
+<ol>
+<li>Choose a policy for the task. The reference run allowed interpreters and package managers (<code>python</code>, <code>python3</code>, <code>pip</code>, <code>pip3</code>), file viewers (<code>ls</code>, <code>cat</code>, <code>wc</code>, <code>grep</code>, <code>find</code>, <code>head</code>, <code>tail</code>), small system tools (<code>which</code>, <code>echo</code>, <code>pwd</code>) and <code>git</code>. It denied <code>rm</code>, <code>sudo</code>, <code>dd</code>, <code>mkfs</code> and <code>mv</code>.</li>
+<li>Place a small CSV in the workspace. The reference repository provides <code>exercise_files/sales.csv</code> for this. Its columns are <code>month</code>, <code>region</code>, <code>units_sold</code>, <code>revenue</code> and it has 20 data rows.</li>
+<li>Clear the workspace contents (not the <code>.git</code> folder if you want history kept), start the agent.</li>
+</ol>
+<h3 id="the-request">The request</h3>
+<blockquote>
+<p>I've put a small CSV file at <code>sales.csv</code> in the workspace. Compute summary statistics (count, mean, median and standard deviation) for each numeric column and save the results as <code>summary.json</code>. If you need any Python libraries, install them.</p>
+</blockquote>
+<h3 id="what-happens">What happens</h3>
+<p>Without further input the agent should: inspect the file, decide it needs a library and install it (so <code>pip</code> must be allowed), write a script, run it, write <code>summary.json</code>, and reply. Your run may keep or delete the helper script, because you did not ask for it either way. There is no progress output, so wait for the final reply.</p>
+<h3 id="check-the-answer-yourself">Check the answer yourself</h3>
+<p>Do not trust the agent's report. Compute the expected figures independently. For the reference <code>sales.csv</code> I calculated these with Python's <code>statistics</code> module:</p>
+<table>
+<thead>
+<tr>
+<th>Column</th>
+<th>Count</th>
+<th>Mean</th>
+<th>Median</th>
+<th>Std dev (sample)</th>
+<th>Std dev (population)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>units_sold</code></td>
+<td>20</td>
+<td>161.75</td>
+<td>165.0</td>
+<td>33.2959</td>
+<td>32.4529</td>
+</tr>
+<tr>
+<td><code>revenue</code></td>
+<td>20</td>
+<td>6470.0</td>
+<td>6600.0</td>
+<td>1331.8369</td>
+<td>1298.114</td>
+</tr>
+</tbody>
+</table>
+<p>Two things to watch for when you compare:
+- <strong>Sample versus population standard deviation.</strong> A pandas <code>describe()</code> reports the <strong>sample</strong> value (the first column of std figures). If the agent used a different convention, the numbers will differ in the second decimal place or earlier. Neither is "wrong", but they mean different things.
+- <strong>Rounding.</strong> Compare to a sensible number of decimals.</p>
+<blockquote>
+<p>These figures are my own computation on the repository's sample file. If your copy of the CSV differs, recompute.</p>
+</blockquote>
+<hr />
+<h2 id="8-what-is-still-unsolved">8. What is still unsolved</h2>
+<table>
+<thead>
+<tr>
+<th>Gap</th>
+<th>Why it matters</th>
+<th>Where it is addressed</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Commands run <strong>directly on your machine</strong></td>
+<td>The run above installed a library into your real Python. A mistake or a hostile instruction touches your real files and network.</td>
+<td>The sandbox section</td>
+</tr>
+<tr>
+<td>Policy is a <strong>name check</strong>, not containment</td>
+<td>See Section 11</td>
+<td>The sandbox section</td>
+</tr>
+<tr>
+<td>Policy values live <strong>in code</strong></td>
+<td>Changing them means editing the harness</td>
+<td>A later lesson moves them into a config file</td>
+</tr>
+<tr>
+<td><strong>No progress output</strong></td>
+<td>The agent looks frozen during long tasks</td>
+<td>The observability section</td>
+</tr>
+<tr>
+<td>Package installs have <strong>no isolation</strong></td>
+<td>Dependencies pile up on the host</td>
+<td>The sandbox section</td>
+</tr>
+<tr>
+<td>Output of big commands can <strong>flood the context</strong></td>
+<td>One <code>cat</code> of a large file costs thousands of tokens</td>
+<td>The context-management section</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="9-final-code-state">9. Final code state</h2>
+<pre><code class="language-text">agent-harness/
+└── harness/
+    ├── agent.py             # ReAct loop, STEP_BUDGET, BUDGET_HIT_MESSAGE, system prompt with bash guidance
+    ├── memory/
+    │   └── agents_md.py
+    └── tools/
+        ├── __init__.py      # now also imports bash
+        ├── registry.py
+        ├── filesystem.py
+        ├── git.py
+        └── bash.py          # run string in shell + policy gate + timeout + output formatting
+exercise_files/
+└── sales.csv                # sample input for the data task
+</code></pre>
+<hr />
+<h2 id="10-design-decisions-and-trade-offs">10. Design decisions and trade-offs</h2>
+<table>
+<thead>
+<tr>
+<th>Decision</th>
+<th>Why</th>
+<th>Trade-off</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>General shell tool over many specific tools</td>
+<td>No ceiling; no per-task tool building</td>
+<td>The model must figure out each workflow; less predictable than a fixed tool</td>
+</tr>
+<tr>
+<td><code>shell=True</code></td>
+<td>Pipes, redirects, chaining</td>
+<td>Opens command injection by the model (and anything that steers it)</td>
+</tr>
+<tr>
+<td><code>cwd=WORKSPACE</code></td>
+<td>Predictable starting point</td>
+<td>Does not confine paths inside commands</td>
+</tr>
+<tr>
+<td>60-second timeout</td>
+<td>Room for installs and downloads</td>
+<td>A hung command costs a minute</td>
+</tr>
+<tr>
+<td>stdout + stderr combined, with a marker</td>
+<td>Model sees both</td>
+<td>One string, not structured data</td>
+</tr>
+<tr>
+<td><code>[bash exit N]</code> and <code>[policy]</code> prefixes</td>
+<td>Model can tell harness text from shell text</td>
+<td>Convention only; the model could still be confused by a command that prints similar text</td>
+</tr>
+<tr>
+<td>Prefer-specific-tools in the prompt</td>
+<td>Safer, cheaper to trace</td>
+<td>A soft constraint the model may ignore</td>
+</tr>
+<tr>
+<td>Step budget with a handover message</td>
+<td>Bounded cost, graceful stop</td>
+<td>A fixed number is crude; some tasks need more</td>
+</tr>
+<tr>
+<td>Raise on empty final content</td>
+<td>Failures are visible</td>
+<td>A crash in a user-facing loop; you may prefer to log and retry in production</td>
+</tr>
+<tr>
+<td>Deny beats allow</td>
+<td>Fail closed</td>
+<td>An accidental entry on the deny-list blocks a needed command</td>
+</tr>
+<tr>
+<td>First-token matching</td>
+<td>Simple and readable</td>
+<td>Easy to bypass (Section 11)</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="11-hardening-ideas-analysis-beyond-the-reference-code">11. Hardening ideas (analysis beyond the reference code)</h2>
+<blockquote>
+<p>These points are <strong>my own review of the code</strong>. I have <strong>not executed</strong> them against the reference implementation or a live model, so treat each as a hypothesis to test in a disposable environment, never on your real machine.</p>
+</blockquote>
+<ol>
+<li><strong>An allowed interpreter is an open door.</strong> If <code>python</code> or <code>python3</code> is on the allow-list, a single allowed command can run arbitrary code (for example through its inline-code option) and call anything, including commands you denied. A first-word list cannot see inside an interpreter.</li>
+<li><strong>Constructs the splitter does not understand.</strong> The code splits only on <code>&amp;&amp;</code>, <code>||</code>, <code>;</code> and <code>|</code>. It does not parse command substitution, backticks, newlines, background <code>&amp;</code>, or wrapper commands that launch other commands. A denied command can in principle appear somewhere the splitter never looks.</li>
+<li><strong>Paths are not fenced.</strong> The file tools reject paths outside the workspace; the bash tool does not. An allowed <code>cat</code> can be pointed at any file the process can read, and redirects can write wherever the process may.</li>
+<li><strong>The model's own settings were dropped.</strong> In the ReAct loop version of <code>agent.py</code>, the backend-specific <code>EXTRA_BODY</code> variable is still defined but none of the model calls pass it. If your backend relied on it (for example to disable a reasoning mode), the loop silently stops sending it. Check each call against your provider's documentation.</li>
+<li><strong>Deny-list as the main defence is the weaker design.</strong> An allow-list that is short and specific is easier to reason about than a deny-list that must anticipate every dangerous command.</li>
+<li><strong>Real containment belongs outside the process.</strong> Run commands in an environment where damage is limited by construction (a container with no network and a mounted workspace). That is the next section's subject.</li>
+</ol>
+<hr />
+<h2 id="12-exercises">12. Exercises</h2>
+<ol>
+<li><strong>Inventory your gaps.</strong> List five requests your current agent cannot answer well and, for each, the one shell command that would. How many different tools would you have needed to build instead?</li>
+<li><strong>Meta-tool or not?</strong> For each of these decide whether bash is a good fit or a specific tool is better, and justify: counting lines in a file, sending an email, querying a database, editing one line in a large file.</li>
+<li><strong>Break the output format.</strong> Make a command write to both streams, then one that fails. Show how each appears to the model. Why is the exit marker needed?</li>
+<li><strong>Timeout drill.</strong> Run a command that sleeps longer than the timeout. What does the model see? Change the message to push the model toward a better next step.</li>
+<li><strong>Budget experiment.</strong> Set <code>STEP_BUDGET = 3</code> and give a task needing six steps. Read the handover message. Then rewrite the budget message so the number comes from the constant.</li>
+<li><strong>Pause on purpose.</strong> Ask for something that needs a file you have not supplied. Confirm the agent asks you instead of inventing one. Is that always what you want?</li>
+<li><strong>Precedence proof.</strong> Put one command on both lists and show which wins, then flip the rule in code and describe what kind of mistake it would cause.</li>
+<li><strong>Policy fuzzing (disposable environment only).</strong> Write ten commands that <em>should</em> be blocked and ten that should pass. Predict the result of each from reading the code, then test them in a throwaway container. Which predictions failed?</li>
+<li><strong>Tighten it.</strong> Replace the deny-list approach with a short allow-list for the CSV task. What is the smallest list that still completes it?</li>
+<li><strong>Independent verification.</strong> Run the data task twice. Compare both <code>summary.json</code> files with your own calculation. Which standard deviation convention did each use?</li>
+<li><strong>Config file.</strong> Move both lists into a JSON file loaded at startup. What happens if the file is missing? Decide whether to fail open or fail closed and justify it.</li>
+</ol>
+<hr />
+<h2 id="13-revision-cards">13. Revision cards</h2>
+<p><strong>Q:</strong> Why does "add a tool for each gap" fail?
+<strong>A:</strong> Every task exposes a new gap, so you never catch up, and the growing list of tool schemas also consumes context and confuses selection.</p>
+<p><strong>Q:</strong> Name the two industry approaches to the tool-ceiling problem.
+<strong>A:</strong> Many specific tools (often with a shell as an escape hatch) versus a few general primitives such as read, edit and bash.</p>
+<p><strong>Q:</strong> What is a meta-tool?
+<strong>A:</strong> A tool that lets the agent construct other tools at runtime, using them once and discarding them.</p>
+<p><strong>Q:</strong> Give the reasons bash is a strong meta-tool.
+<strong>A:</strong> It is universal, it gives free access to installed utilities and interpreters, it composes with pipes and chaining, and models already know it well.</p>
+<p><strong>Q:</strong> What is runtime tool synthesis?
+<strong>A:</strong> The agent composes a shell command that provides a capability missing from its tool list, runs it, and uses the output.</p>
+<p><strong>Q:</strong> Why does the bash tool use <code>shell=True</code> while git used an argument list?
+<strong>A:</strong> Pipes, redirects and chaining need a shell to interpret them. The cost is the risk of arbitrary commands.</p>
+<p><strong>Q:</strong> What does <code>cwd=WORKSPACE</code> protect against, and what does it not?
+<strong>A:</strong> It sets where commands start. It does not stop a command from naming paths outside the workspace.</p>
+<p><strong>Q:</strong> Why are timeouts and exit codes returned as text?
+<strong>A:</strong> So the model can read the failure and try something else instead of the loop crashing.</p>
+<p><strong>Q:</strong> What do the <code>[bash exit N]</code> and <code>[policy]</code> brackets mean?
+<strong>A:</strong> The text was generated by the harness, not by the shell.</p>
+<p><strong>Q:</strong> What does ReAct stand for in a harness?
+<strong>A:</strong> Reason, act, observe, repeat: call the model, run its tools, return the results, call again until it answers in text.</p>
+<p><strong>Q:</strong> How does a ReAct loop end?
+<strong>A:</strong> The model replies without tool calls, or the step budget is reached.</p>
+<p><strong>Q:</strong> What happens when the step budget is hit?
+<strong>A:</strong> The harness injects a handover system message and calls the model with <code>tool_choice="none"</code> so it summarises what was done, what remains, and what to ask next.</p>
+<p><strong>Q:</strong> Why raise an error on empty final content?
+<strong>A:</strong> A silent placeholder would hide a real fault such as a bad API response or exhausted credits.</p>
+<p><strong>Q:</strong> What is the allow-list/deny-list precedence rule and why?
+<strong>A:</strong> Deny wins. It fails closed, matching common security systems.</p>
+<p><strong>Q:</strong> Why is a first-token policy not a security boundary?
+<strong>A:</strong> It checks only the first word of each split segment, so allowed interpreters, unparsed shell syntax and unfenced paths can slip past it.</p>
+<p><strong>Q:</strong> When should a ReAct agent stop and ask you something?
+<strong>A:</strong> When it lacks information only you can supply, not merely because a step finished.</p><div class="widget" id="w5"><h3>Interactive lab: the policy gate and the ReAct loop</h3>
+<p>Both labs are small JavaScript re-implementations of the Python logic, for learning. They are not the real harness.</p>
+<div><button id="a1" class="on">Policy gate</button><button id="a2">ReAct loop and step budget</button></div>
+<div id="q1" style="margin-top:10px">
+<p>Allow list (comma separated, empty = permissive):<br><input id="al" value="python,python3,pip,ls,cat,wc,grep,git" style="width:95%;padding:6px;border-radius:8px;border:1px solid var(--bd);background:var(--bg);color:var(--fg)"></p>
+<p>Deny list:<br><input id="dl" value="rm,sudo,dd,mkfs,mv" style="width:95%;padding:6px;border-radius:8px;border:1px solid var(--bd);background:var(--bg);color:var(--fg)"></p>
+<p>Command:<br><input id="cm" value="ls && rm -rf notes" style="width:95%;padding:6px;border-radius:8px;border:1px solid var(--bd);background:var(--bg);color:var(--fg)"></p>
+<div id="ex"></div><pre id="po" style="white-space:pre-wrap;margin-top:8px"></pre>
+<p style="color:var(--mut);font-size:.9rem">Try the last two presets: they show why a first-token check is a speed bump, not a wall.</p></div>
+<div id="q2" style="margin-top:10px;display:none">
+<p>Step budget: <b id="bv">4</b> <input type="range" id="bs" min="1" max="8" value="4"></p>
+<p>Task: "write fib.py, run it, show the output" needs these tool rounds:</p>
+<pre id="ro" style="white-space:pre-wrap"></pre></div></div>
+<script>
+(function(){
+const $=id=>document.getElementById(id);
+const SEP=["&&","||",";","|"];
+function segs(c){let s=[c];for(const sep of SEP){s=s.flatMap(x=>x.split(sep))}return s}
+function first(s){s=s.trim();return s?s.split(/\s+/)[0]:""}
+function parse(v){return new Set(v.split(',').map(x=>x.trim()).filter(Boolean))}
+function run(){const A=parse($('al').value),D=parse($('dl').value),c=$('cm').value;
+const sg=segs(c),tk=sg.map(first).filter(Boolean);let verdict="ALLOWED: command would reach the shell";
+for(const t of tk){if(D.has(t)){verdict="BLOCKED: '"+t+"' is on the deny list";break}}
+if(verdict.startsWith("ALLOWED")&&A.size){for(const t of tk){if(!A.has(t)){verdict="BLOCKED: '"+t+"' is not on the allow list";break}}}
+$('po').textContent="segments : "+JSON.stringify(sg)+"\nfirst tokens : "+JSON.stringify(tk)+"\nverdict : "+verdict;
+$('po').style.borderLeft="4px solid "+(verdict.startsWith("ALLOWED")?"#d97706":"#dc2626")}
+const P=[["ls && rm -rf notes","chained rm is caught"],["cat a.txt | rm b.txt","pipe segment caught"],["pip install pandas","allowed"],["python -c \"import os; os.remove('x')\"","allowed: python can do anything"],["ls $(rm x)","substitution is not parsed"],["cat /etc/passwd","path is not fenced"]];
+P.forEach(p=>{const b=document.createElement('button');b.textContent=p[0].length>22?p[0].slice(0,22)+'...':p[0];b.title=p[1];b.onclick=()=>{$('cm').value=p[0];run()};$('ex').appendChild(b)});
+['al','dl','cm'].forEach(i=>$(i).oninput=run);run();
+const steps=["1 write fib.py","2 run: python fib.py","3 (observe output, nothing to fix)","4 optional: read the file back","5 optional: git_commit","6 optional: verify"];
+function ro(){const B=+$('bs').value;$('bv').textContent=B;let o="";
+for(let i=0;i<steps.length;i++){o+=(i<B?"[run]    ":"[SKIPPED] ")+steps[i]+"\n"}
+o+="\n"+(B>=steps.length?"The model replies in text when it stops asking for tools: normal exit.":"Budget hit after "+B+" rounds: harness injects the 'summarise and hand back' message and calls the model with tool_choice=none. The user gets: done / remaining / what to ask next.");
+$('ro').textContent=o}
+$('bs').oninput=ro;ro();
+function tab(n){$('q1').style.display=n==1?'block':'none';$('q2').style.display=n==2?'block':'none';$('a1').className=n==1?'on':'';$('a2').className=n==2?'on':''}
+$('a1').onclick=()=>tab(1);$('a2').onclick=()=>tab(2);
+})();
+</script>
+</main>
+<script type="module">import m from "https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.esm.min.mjs";m.initialize({startOnLoad:false,theme:matchMedia('(prefers-color-scheme: dark)').matches?'dark':'default'});await m.run({querySelector:'.mermaid'});</script>
+</body></html>

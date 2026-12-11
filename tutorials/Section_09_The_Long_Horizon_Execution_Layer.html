@@ -1,0 +1,1845 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Section 9: The Long-Horizon Execution Layer</title>
+<style>
+:root{--bg:#fafaf7;--fg:#1f2328;--mut:#59636e;--acc:#c2410c;--card:#fff;--bd:#e5e2d9}
+@media(prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e6e6e6;--mut:#9aa4af;--acc:#fb923c;--card:#1e2126;--bd:#2f343b}}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.65 system-ui,-apple-system,Segoe UI,sans-serif}
+main{max-width:860px;margin:0 auto;padding:40px 22px 80px}
+h1{font-size:2rem;border-bottom:3px solid var(--acc);padding-bottom:.4rem}h2{margin-top:2.4rem;border-bottom:1px solid var(--bd);padding-bottom:.3rem}h3{color:var(--acc)}
+table{border-collapse:collapse;width:100%;margin:1rem 0;font-size:.93rem}th,td{border:1px solid var(--bd);padding:8px 10px;text-align:left;vertical-align:top}th{background:var(--card)}
+blockquote{border-left:4px solid var(--acc);margin:1rem 0;padding:.2rem 1rem;background:var(--card);color:var(--mut)}
+code{background:var(--card);padding:1px 5px;border-radius:4px;border:1px solid var(--bd)}pre{background:var(--card);padding:14px;border-radius:8px;overflow:auto;border:1px solid var(--bd)}
+.mermaid{background:var(--card);text-align:center}
+.widget{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:16px;margin:1.5rem 0}
+.widget button{margin:3px;padding:7px 12px;border-radius:8px;border:1px solid var(--bd);background:var(--bg);color:var(--fg);cursor:pointer;font:inherit}
+.widget button.on{background:var(--acc);color:#fff;border-color:var(--acc)}
+</style></head><body><main><h1 id="section-9-the-long-horizon-execution-layer">Section 9: The Long-Horizon Execution Layer</h1>
+<p>Your harness can now keep a single session lean. That does not help when a task is too big for one pass: the agent stops at step four of seven, forgets a decision it made earlier, or the work spans several days. This section adds three mechanisms for that: a <strong>plan file</strong> the agent maintains, the <strong>Ralph loop</strong> that refuses early stops, and <strong>subagents</strong> that take independent work into their own context.</p>
+<p>By the end you will be able to:
+- tell the three long-horizon failure modes apart: decomposition, early stopping and incoherence
+- build a plan file with a strict format, a dedicated update tool, session-start injection and periodic reminders
+- build a two-stage completion check and a continuation loop that restarts from a fresh context
+- build a subagent tool with its own prompt, a restricted tool set and execution logs
+- explain what each mechanism costs, and where each one can fail
+- run a full-stack workshop with an ablation</p>
+<h2 id="contents">Contents</h2>
+<ol>
+<li><a href="#1-long-context-versus-long-horizon">Long context versus long horizon</a></li>
+<li><a href="#2-three-failure-modes">Three failure modes</a></li>
+<li><a href="#3-planning-support-design">Planning support: design</a></li>
+<li><a href="#4-planning-support-the-code">Planning support: the code</a></li>
+<li><a href="#5-planning-support-seeing-it-work">Planning support: seeing it work</a></li>
+<li><a href="#6-the-ralph-loop-design">The Ralph loop: design</a></li>
+<li><a href="#7-the-ralph-loop-the-code">The Ralph loop: the code</a></li>
+<li><a href="#8-the-ralph-loop-seeing-it-work">The Ralph loop: seeing it work</a></li>
+<li><a href="#9-subagents-design">Subagents: design</a></li>
+<li><a href="#10-subagents-the-code">Subagents: the code</a></li>
+<li><a href="#11-subagents-seeing-it-work">Subagents: seeing it work</a></li>
+<li><a href="#12-the-workshop-an-e-commerce-api">The workshop: an e-commerce API</a></li>
+<li><a href="#13-final-code-state">Final code state</a></li>
+<li><a href="#14-design-decisions-and-trade-offs">Design decisions and trade-offs</a></li>
+<li><a href="#15-limits-and-hardening-ideas-my-analysis">Limits and hardening ideas (my analysis)</a></li>
+<li><a href="#16-exercises">Exercises</a></li>
+<li><a href="#17-revision-cards">Revision cards</a></li>
+</ol>
+<blockquote>
+<p><strong>Code provenance.</strong> Code blocks are copied verbatim from the reference repository's per-lesson branches. Explanations, tables and exercises are original. Items marked "my analysis" come from reading the code, not running it. The course's own repository calls this material "Chapter 8"; the course platform lists it as Section 9. I use the platform's numbering.</p>
+</blockquote>
+<hr />
+<h2 id="1-long-context-versus-long-horizon">1. Long context versus long horizon</h2>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Long context</th>
+<th>Long horizon</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Question</td>
+<td>How do I keep one session's window healthy?</td>
+<td>How do I get a big task finished, even across sessions?</td>
+</tr>
+<tr>
+<td>Symptom</td>
+<td>Quality drops, cost rises</td>
+<td>Agent stops early, wanders, contradicts itself</td>
+</tr>
+<tr>
+<td>Tools you already have</td>
+<td>Compaction, tool offloading</td>
+<td>None yet</td>
+</tr>
+<tr>
+<td>Tools this section adds</td>
+<td>Subagents help here too</td>
+<td>Plan file, Ralph loop, subagents</td>
+</tr>
+</tbody>
+</table>
+<p>Two examples of the horizon problem:
+- <strong>Across sessions.</strong> You start work on Monday, close the terminal, and want to resume on Tuesday from where you stopped.
+- <strong>Inside one session.</strong> The task is complex, and the agent says it is done after step five when three steps remain.</p>
+<p>The two problems feed each other. A perfectly compacted 60,000-token session can still stop early. Fixing the horizon without managing context just fills the window with noise. You need both.</p>
+<hr />
+<h2 id="2-three-failure-modes">2. Three failure modes</h2>
+<h3 id="decomposition-failure-how-the-work-is-planned">Decomposition failure (how the work is planned)</h3>
+<table>
+<thead>
+<tr>
+<th>Variant</th>
+<th>What happens</th>
+<th>Example: "REST API with auth, CRUD for posts, and tests"</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Under-decomposition</td>
+<td>The agent starts writing code with no plan, then restructures repeatedly</td>
+<td>Opens <code>app.py</code> immediately, discovers auth halfway, rewrites</td>
+</tr>
+<tr>
+<td>Over-decomposition</td>
+<td>So many tiny steps that "done" loses meaning</td>
+<td>A 47-step plan including "import Flask"</td>
+</tr>
+<tr>
+<td>Wrong boundaries</td>
+<td>Steps split by layer, forcing backtracking</td>
+<td>"All routes", then "all auth", then "all tests"</td>
+</tr>
+</tbody>
+</table>
+<p>Better boundaries slice by resource: finish users completely, then posts, then comments.</p>
+<h3 id="early-stopping-how-the-work-is-executed">Early stopping (how the work is executed)</h3>
+<p>The agent declares completion mid-task. Typical forms:
+- It implements authentication, tests it by hand, and says "let me know if you want more", but wrote no automated tests and left the README untouched.
+- Asked to fix failing tests, it fixes one, confirms that one, and reports success.</p>
+<p>Models tend to favour the shortest path to a plausible finish.</p>
+<h3 id="incoherence">Incoherence</h3>
+<p>Later actions contradict earlier ones. An error format decided at turn 3 is ignored at turn 15, leaving two formats in one codebase. A research report cites a source one way in turn 4 and the opposite in turn 20.</p>
+<table>
+<thead>
+<tr>
+<th>Failure</th>
+<th>Mechanism in this section</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Decomposition</td>
+<td>Plan file with a dedicated update tool</td>
+</tr>
+<tr>
+<td>Early stopping</td>
+<td>Ralph loop</td>
+</tr>
+<tr>
+<td>Incoherence</td>
+<td>Plan visible at all times, plus self-verification after major steps (the plan helps; no automatic verification is built here, see section 15)</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="3-planning-support-design">3. Planning support: design</h2>
+<table>
+<thead>
+<tr>
+<th>Decision</th>
+<th>Choice</th>
+<th>Why</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Where the plan lives</td>
+<td><code>plan.md</code> in the workspace</td>
+<td>Same idea as <code>AGENTS.md</code>: a file that survives the session</td>
+</tr>
+<tr>
+<td>How it is changed</td>
+<td>A dedicated <code>update_plan</code> tool</td>
+<td>The generic write tool cannot edit one section of a file</td>
+</tr>
+<tr>
+<td>Format</td>
+<td>Strict markdown the harness renders itself</td>
+<td>A guaranteed parseable format</td>
+</tr>
+<tr>
+<td>Who owns what</td>
+<td>Harness: format, injection, reminders. Model: when to plan and how to decompose</td>
+<td>Bookkeeping is a task models skip</td>
+</tr>
+<tr>
+<td>Reminders</td>
+<td>Harness injects one every N user turns while open items exist</td>
+<td>A hard constraint, because a prompt rule alone gets ignored</td>
+</tr>
+<tr>
+<td>Session start</td>
+<td>An existing plan is injected as a system message</td>
+<td>The agent sees it without being told</td>
+</tr>
+<tr>
+<td>Size cap</td>
+<td>5,000 characters injected</td>
+<td>A good plan is a few hundred characters. A person can also paste in a huge file</td>
+</tr>
+<tr>
+<td>Write guard</td>
+<td>Writing <code>plan.md</code> with the normal write tool is refused</td>
+<td>Forces use of <code>update_plan</code></td>
+</tr>
+</tbody>
+</table>
+<p>The three statuses are <code>todo</code>, <code>done</code> and <code>blocked</code>.</p>
+<h3 id="configuration">Configuration</h3>
+<pre><code class="language-python"># -- Planning support -- 
+# The name of the plan file inside the workspace. Kept as a constant
+# (not user-configurable per session) so the model can be told about
+# the exact filename in the system prompt.
+PLAN_FILENAME: str = &quot;plan.md&quot;
+
+# How often (in assistant turns) the harness injects a reminder to
+# update the plan. Only fires when plan.md exists and has at least
+# one open item. Same shape as compaction firing on a threshold —
+# harness owns when, model owns what.
+#
+# Lower = more nagging but tighter plan freshness. Higher = quieter
+# but more plan drift. 2 allows it to trigger constantly for updates: plans stay fresh within
+# a small window of turns, without spamming every turn.
+PLAN_REMINDER_INTERVAL: int = 2
+
+# Maximum characters to inject from plan.md at session start. Plans
+# rarely get near this — a normal plan is a few hundred chars. This
+# just caps a pathological case (someone accidentally pipes a huge
+# file into plan.md, session start would otherwise inject the whole
+# thing). At 4 chars/token, ~5000 chars ≈ 1250 tokens.
+PLAN_INJECTION_MAX_CHARS: int = 5000
+</code></pre>
+<p>The reminder interval of 2 is deliberately low so you can see it in a demo. Each reminder can cost model calls, so tune it for real work.</p>
+<hr />
+<h2 id="4-planning-support-the-code">4. Planning support: the code</h2>
+<h3 id="the-planning-module">The planning module</h3>
+<pre><code class="language-python">&quot;&quot;&quot;Planning support: a persistent plan.md file that the agent maintains
+via the dedicated update_plan tool.
+
+The harness owns three things:
+1. The plan.md format (strict markdown checkbox list)
+2. The session-start injection (loads plan.md into context on turn 1)
+3. Periodic update reminders (nudges the agent every N turns)
+
+The model owns two things:
+1. When to create the plan (decides a task warrants planning)
+2. What tasks belong in the plan (decomposition is a model responsibility)
+
+&quot;&quot;&quot;
+
+from datetime import datetime, timezone
+from pathlib import Path
+
+from harness.config import (
+    PLAN_FILENAME,
+    PLAN_REMINDER_INTERVAL,
+    PLAN_INJECTION_MAX_CHARS,
+    WORKSPACE,
+)
+from harness.tools.registry import tool
+
+# The three allowed status values. Kept as a set for O(1) validation
+# and as a canonical source of truth for the status vocabulary.
+VALID_STATUSES = {&quot;todo&quot;, &quot;done&quot;, &quot;blocked&quot;}
+
+# Mapping from status to the checkbox representation. Only &quot;done&quot;
+# gets the [x]; everything else is [ ] with the status noted inline.
+_CHECKBOX = {
+    &quot;todo&quot;: &quot;[ ]&quot;,
+    &quot;done&quot;: &quot;[x]&quot;,
+    &quot;blocked&quot;: &quot;[ ]&quot;,
+}
+
+
+def _plan_path() -&gt; Path:
+    &quot;&quot;&quot;Absolute path to workspace/plan.md.&quot;&quot;&quot;
+    return WORKSPACE / PLAN_FILENAME
+
+
+def _now_iso() -&gt; str:
+    &quot;&quot;&quot;UTC timestamp in ISO-8601 for log entries.&quot;&quot;&quot;
+    return datetime.now(timezone.utc).strftime(&quot;%Y-%m-%dT%H:%M:%SZ&quot;)
+
+
+def _empty_plan(goal: str = &quot;New task&quot;) -&gt; str:
+    &quot;&quot;&quot;The initial plan.md content when the file is created for the first time.&quot;&quot;&quot;
+    return (
+        f&quot;# Plan: {goal}\n\n&quot;
+        f&quot;## Status: in progress\n\n&quot;
+        f&quot;## Tasks\n\n&quot;
+        f&quot;## Log\n&quot;
+        f&quot;- {_now_iso()} — Plan created\n&quot;
+    )
+
+
+def _parse_tasks(plan_text: str) -&gt; list[dict]:
+    &quot;&quot;&quot;Extract the task list from plan.md.
+
+    Returns a list of {text, status, notes} dicts, one per task line.
+    Handles the strict format the harness produces; malformed lines
+    are skipped (defensive — if the file was manually edited into an
+    invalid state, we don't crash).
+    &quot;&quot;&quot;
+    tasks = []
+    in_tasks_section = False
+
+    for line in plan_text.splitlines():
+        stripped = line.strip()
+
+        # Section boundaries.
+        if stripped.startswith(&quot;## Tasks&quot;):
+            in_tasks_section = True
+            continue
+        if stripped.startswith(&quot;## &quot;) and in_tasks_section:
+            in_tasks_section = False
+            continue
+
+        if not in_tasks_section:
+            continue
+
+        # Task line — either &quot;- [x] text&quot; (done) or &quot;- [ ] text&quot; (open).
+        if stripped.startswith(&quot;- [x] &quot;):
+            tasks.append({&quot;text&quot;: stripped[6:], &quot;status&quot;: &quot;done&quot;, &quot;notes&quot;: None})
+        elif stripped.startswith(&quot;- [ ] &quot;):
+            # Check for a &quot;(blocked)&quot; marker inline. Simple heuristic:
+            # a bracketed status suffix marks non-done open items.
+            text = stripped[6:]
+            status = &quot;blocked&quot; if text.endswith(&quot; (blocked)&quot;) else &quot;todo&quot;
+            if status == &quot;blocked&quot;:
+                text = text[: -len(&quot; (blocked)&quot;)]
+            tasks.append({&quot;text&quot;: text, &quot;status&quot;: status, &quot;notes&quot;: None})
+        elif stripped.startswith(&quot;- Notes: &quot;) and tasks:
+            # Notes attach to the most recent task.
+            tasks[-1][&quot;notes&quot;] = stripped[9:]
+
+    return tasks
+
+
+def _render_plan(goal: str, tasks: list[dict], log_entries: list[str]) -&gt; str:
+    &quot;&quot;&quot;Render the plan.md file from its components.
+
+    Produces the strict format the harness parses. Every write goes
+    through here — the format is guaranteed correct because the harness
+    controls the serialization.
+    &quot;&quot;&quot;
+    lines = [f&quot;# Plan: {goal}&quot;, &quot;&quot;, &quot;## Status: in progress&quot;, &quot;&quot;, &quot;## Tasks&quot;, &quot;&quot;]
+
+    for task in tasks:
+        marker = _CHECKBOX[task[&quot;status&quot;]]
+        suffix = &quot; (blocked)&quot; if task[&quot;status&quot;] == &quot;blocked&quot; else &quot;&quot;
+        lines.append(f&quot;- {marker} {task['text']}{suffix}&quot;)
+        if task.get(&quot;notes&quot;):
+            lines.append(f&quot;  - Notes: {task['notes']}&quot;)
+
+    lines.extend([&quot;&quot;, &quot;## Log&quot;])
+    for entry in log_entries:
+        lines.append(f&quot;- {entry}&quot;)
+
+    return &quot;\n&quot;.join(lines) + &quot;\n&quot;
+
+
+def _extract_goal(plan_text: str) -&gt; str:
+    &quot;&quot;&quot;Extract the goal from the plan's first heading. Falls back to 'New task'.&quot;&quot;&quot;
+    for line in plan_text.splitlines():
+        if line.startswith(&quot;# Plan: &quot;):
+            return line[len(&quot;# Plan: &quot;):].strip()
+    return &quot;New task&quot;
+
+
+def _extract_log(plan_text: str) -&gt; list[str]:
+    &quot;&quot;&quot;Extract log entries from the plan. Falls back to empty list.&quot;&quot;&quot;
+    entries = []
+    in_log = False
+    for line in plan_text.splitlines():
+        if line.strip() == &quot;## Log&quot;:
+            in_log = True
+            continue
+        if in_log and line.strip().startswith(&quot;- &quot;):
+            entries.append(line.strip()[2:])
+    return entries
+
+
+def has_open_items() -&gt; bool:
+    &quot;&quot;&quot;True if plan.md exists and has at least one non-done task.&quot;&quot;&quot;
+    path = _plan_path()
+    if not path.exists():
+        return False
+    tasks = _parse_tasks(path.read_text())
+    return any(t[&quot;status&quot;] != &quot;done&quot; for t in tasks)
+
+
+def load_plan_for_injection() -&gt; str | None:
+    &quot;&quot;&quot;Return the plan.md content for session-start injection, or None if no plan.
+
+    Caps at PLAN_INJECTION_MAX_CHARS with a truncation marker if the file is
+    pathologically large. Real plans are small; this is a guard, not a common path.
+    &quot;&quot;&quot;
+    path = _plan_path()
+    if not path.exists():
+        return None
+
+    content = path.read_text()
+    if len(content) &gt; PLAN_INJECTION_MAX_CHARS:
+        truncated = content[:PLAN_INJECTION_MAX_CHARS]
+        return truncated + f&quot;\n\n[Truncated at {PLAN_INJECTION_MAX_CHARS} chars]&quot;
+    return content
+
+
+def build_reminder_message() -&gt; str:
+    &quot;&quot;&quot;The system message the harness injects when the reminder fires.&quot;&quot;&quot;
+    return (
+        &quot;[Planning reminder] You have open items in plan.md. &quot;
+        &quot;If you've made progress on any of them, call `update_plan` now &quot;
+        &quot;before continuing.&quot;
+    )
+
+
+@tool
+def update_plan(task: str, status: str, notes: str | None = None) -&gt; str:
+    &quot;&quot;&quot;Update the plan.md file for the current session.
+
+    Creates plan.md if it doesn't exist. Adds the task if it isn't already
+    in the plan. Updates status if it is. Optionally attaches notes.
+
+    Use this for EVERY state change on plan.md — creating a new task,
+    marking one done, marking one blocked. Do NOT use write() on plan.md
+    directly; that call will be refused.
+
+    Args:
+        task: The task text. If a matching task already exists in the plan,
+            its status is updated. If not, the task is added with the given
+            status.
+        status: One of &quot;todo&quot;, &quot;done&quot;, or &quot;blocked&quot;.
+        notes: Optional notes to attach to the task. Overwrites any previous
+            notes on the same task.
+
+    Returns:
+        A short confirmation string.
+    &quot;&quot;&quot;
+    # Step 1: validate the status. Return a clear error the model can recover from.
+    if status not in VALID_STATUSES:
+        return (
+            f&quot;error: invalid status {status!r}. &quot;
+            f&quot;Valid statuses: {sorted(VALID_STATUSES)}&quot;
+        )
+
+    path = _plan_path()
+
+    # Step 2: load the existing plan or bootstrap a new one.
+    if path.exists():
+        existing_text = path.read_text()
+        goal = _extract_goal(existing_text)
+        tasks = _parse_tasks(existing_text)
+        log_entries = _extract_log(existing_text)
+    else:
+        # First call — bootstrap the plan. The task text becomes the initial goal
+        # if no better goal is available. This is a compromise: we don't force
+        # the model to call a separate create_plan first, but we get a sensible
+        # default when it doesn't.
+        goal = task
+        tasks = []
+        log_entries = [f&quot;{_now_iso()} — Plan created&quot;]
+
+    # Step 3: find or add the task. Case-sensitive exact match — same task
+    # text with different capitalization is treated as different tasks
+    # (avoids fuzzy-match surprise).
+    matching = next((t for t in tasks if t[&quot;text&quot;] == task), None)
+
+    if matching is not None:
+        prev_status = matching[&quot;status&quot;]
+        matching[&quot;status&quot;] = status
+        if notes is not None:
+            matching[&quot;notes&quot;] = notes
+        log_entries.insert(0, f&quot;{_now_iso()} — Task {task!r} moved {prev_status} → {status}&quot;)
+        action = f&quot;updated task {task!r} to {status}&quot;
+    else:
+        tasks.append({&quot;text&quot;: task, &quot;status&quot;: status, &quot;notes&quot;: notes})
+        log_entries.insert(0, f&quot;{_now_iso()} — Task {task!r} added as {status}&quot;)
+        action = f&quot;added task {task!r} as {status}&quot;
+
+    # Step 4: render and write. The render is deterministic — every plan
+    # written by update_plan is in the harness's canonical format.
+    path.write_text(_render_plan(goal, tasks, log_entries))
+
+    return f&quot;[update_plan] {action}&quot;
+</code></pre>
+<p>How it fits together:
+- <strong>Parsing is strict and forgiving.</strong> <code>_parse_tasks</code> understands only the format the harness writes, and skips lines it cannot parse so a hand-edited file does not crash the session.
+- <strong>Rendering owns the format.</strong> Every write goes through <code>_render_plan</code>, so the file is always in the canonical shape.
+- <strong><code>update_plan</code> creates or updates.</strong> If the file is missing it bootstraps one, using the first task text as the goal. If the task text matches an existing task exactly, the status changes. Otherwise a task is added.
+- <strong>A log accumulates.</strong> Each change inserts a timestamped line at the top.
+- <strong><code>has_open_items</code></strong> is the cheap question the rest of the section keeps asking.</p>
+<h3 id="refusing-direct-writes">Refusing direct writes</h3>
+<pre><code class="language-python">@tool
+def write(path: str, content: str) -&gt; str:
+    &quot;&quot;&quot;Write content to a file in the workspace.
+
+    Overwrites the file if it exists; creates it (and any parent
+    directories) if it doesn't. Path is relative to the workspace root.
+
+    Cannot be used to write AGENTS.md — that file is memory-managed
+    via the `remember` tool. Use `remember(category, entry)` instead.
+
+    Cannot be used to write plan.md — that file is plan-managed via
+    the `update_plan` tool. Use `update_plan(task, status)` instead.
+    &quot;&quot;&quot;
+    # Step 1a: refuse AGENTS.md — memory writes must go through remember().
+    if path == &quot;AGENTS.md&quot; or path.endswith(&quot;/AGENTS.md&quot;):
+        return (
+            &quot;[write] AGENTS.md is memory-managed. Use the `remember` tool &quot;
+            &quot;with a category and entry instead of write().&quot;
+        )
+
+    # Step 1b: refuse plan.md — plan writes must go through update_plan(). 
+    if path == PLAN_FILENAME or path.endswith(f&quot;/{PLAN_FILENAME}&quot;):
+        return (
+            f&quot;[write] {PLAN_FILENAME} is plan-managed. Use the `update_plan` &quot;
+            f&quot;tool with task and status arguments instead of write().&quot;
+        )
+
+    # Step 2: (existing logic unchanged)
+    resolved = _resolve_path(path)
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    resolved.write_text(content)
+    return f&quot;wrote {path}&quot;
+</code></pre>
+<h3 id="registering-the-tool">Registering the tool</h3>
+<pre><code class="language-python"># Re-export the registry for convenient `from harness.tools import registry`.
+from harness.tools.registry import registry
+
+# Import each tool module for its side effects (the @tool decorators run on import).
+# Add a new tool category? Add its import here.
+from harness.tools import filesystem  # noqa: F401 — imported for side effects
+
+from harness.tools import git  # noqa: F401
+
+from harness.tools import bash # noqa: F401
+
+from harness.tools import web_search    # noqa: F401 — imported for side effects
+
+from harness.rag import recall    # noqa: F401 — imported for side effects
+
+from harness.planning import update_plan
+</code></pre>
+<h3 id="session-start-injection-and-the-reminder-counter">Session-start injection and the reminder counter</h3>
+<pre><code class="language-python">from harness.planning import (
+    load_plan_for_injection,
+    has_open_items,
+    build_reminder_message,
+)
+</code></pre>
+<pre><code class="language-python">        # Session-start plan injection — same shape as AGENTS.md loading above.
+        # If workspace/plan.md exists, inject its contents as a system message
+        # so the agent sees the current plan on turn 1 without asking.
+        plan_content = load_plan_for_injection()
+        if plan_content is not None:
+            messages.append({
+                &quot;role&quot;: &quot;system&quot;,
+                &quot;content&quot;: f&quot;## Current plan (from workspace/plan.md)\n\n{plan_content}&quot;,
+            })
+
+            print(f&quot;[Loaded plan.md into context: {len(plan_content):,} chars]&quot;)
+
+        # Track turns since the last planning reminder was fired. 
+        # Per-session state — must persist across all turns of the outer loop,
+        # not reset each iteration. Increments on each user turn; resets to 0
+        # when a reminder fires.
+
+        turns_since_reminder = 0
+</code></pre>
+<pre><code class="language-python">            # Fire the planning reminder if the interval has elapsed AND
+            # plan.md has open items. Prepended as a system message so it
+            # arrives ahead of the ReAct loop's first model call this turn.
+            turns_since_reminder += 1
+            if turns_since_reminder &gt;= PLAN_REMINDER_INTERVAL and has_open_items():
+                messages.append({&quot;role&quot;: &quot;system&quot;, &quot;content&quot;: build_reminder_message()})
+
+                print(f&quot;[Planning reminder injected — {turns_since_reminder} turns since last]&quot;)
+                turns_since_reminder = 0
+</code></pre>
+<h3 id="the-soft-rules-in-the-system-prompt">The soft rules in the system prompt</h3>
+<pre><code class="language-text">- ALWAYS call update_plan(task, status) when you complete a step or   
+  subtask on a multi-step task. This is how the harness knows work has
+  progressed. Skipping this call leaves the plan stale and misleading.
+- NEVER use write() on plan.md directly. That call will be refused.
+  Use update_plan(task, status[, notes]) for every plan state change.
+- For any multi-step task, create the initial plan on your first turn
+  of work by calling update_plan for each initial subtask (status=&quot;todo&quot;
+  by default). Don't wait to be prompted.
+</code></pre>
+<p>Notice the split: the prompt asks the model to maintain the plan (soft constraint), and the reminder plus the write guard back it up (hard constraints).</p>
+<hr />
+<h2 id="5-planning-support-seeing-it-work">5. Planning support: seeing it work</h2>
+<p>The lecture's demo prompt asked for a small Flask API with project setup, a users endpoint with CRUD, token-based auth and pytest tests.</p>
+<table>
+<thead>
+<tr>
+<th>Observation</th>
+<th>What the instructor showed</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Plan creation</td>
+<td>The agent called <code>update_plan</code> several times to create <code>plan.md</code> before coding</td>
+</tr>
+<tr>
+<td>Progress</td>
+<td>He kept the file open beside the terminal and watched checkboxes flip as work completed</td>
+</tr>
+<tr>
+<td>Result</td>
+<td>A fully ticked plan and a working API with tests</td>
+</tr>
+</tbody>
+</table>
+<p>Note two honest points:
+- The captions render the auth type as "judge-based", which is a transcription error for the token standard. I read it as JWT from context.
+- He attributed the ticking to the reminders. See section 15 (item 1): reading the code suggests the reminder counter may not have reached its threshold in a single-prompt demo, so the system-prompt rules may have done the work. I did not run it.</p>
+<hr />
+<h2 id="6-the-ralph-loop-design">6. The Ralph loop: design</h2>
+<p>The Ralph loop is a hook on the moment the agent says it is finished. The harness, not the agent, decides whether it really is.</p>
+<table>
+<thead>
+<tr>
+<th>Decision</th>
+<th>Choice</th>
+<th>Reason</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Who judges</td>
+<td>The harness. The system prompt is not changed</td>
+<td>The model is the thing being judged</td>
+</tr>
+<tr>
+<td>Check 1 (cheap)</td>
+<td>Does <code>plan.md</code> still have open items?</td>
+<td>No model call needed</td>
+</tr>
+<tr>
+<td>Check 2 (expensive)</td>
+<td>A model call asks whether the goal is met</td>
+<td>Catches "plan ticked but goal not met"</td>
+</tr>
+<tr>
+<td>Order</td>
+<td>Cheap first, semantic second</td>
+<td>Save money</td>
+</tr>
+<tr>
+<td>Trigger</td>
+<td><strong>User-invoked</strong> with <code>/ralph</code></td>
+<td>An automatic version caused regressions: ordinary chats triggered it, and it looped when the agent asked the user a question</td>
+</tr>
+<tr>
+<td>On continuation</td>
+<td>Clear the whole message list, rebuild the starting context (system prompt, <code>AGENTS.md</code>, plan), inject <code>continue</code></td>
+<td>Fresh attention, with persistent state kept in files</td>
+</tr>
+<tr>
+<td>Cap</td>
+<td>10 continuations</td>
+<td>Prevent runaway loops</td>
+</tr>
+<tr>
+<td>Evaluator model</td>
+<td>Configurable, same model by default</td>
+<td>A cheaper model may do</td>
+</tr>
+<tr>
+<td>Bad evaluator output</td>
+<td>Treat as done</td>
+<td>Never loop on a parse failure</td>
+</tr>
+<tr>
+<td>Goal</td>
+<td>The last non-command user input</td>
+<td>Not every message is a goal</td>
+</tr>
+</tbody>
+</table>
+<blockquote>
+<p>The lecture says the goal comes from the input that caused the plan to be created. The code instead uses the last substantive input. I follow the code.</p>
+</blockquote>
+<h3 id="configuration_1">Configuration</h3>
+<pre><code class="language-python"># -- Ralph loop --  
+# Maximum number of times Ralph will force continuation within a single
+# user turn. When hit, Ralph prints a warning and returns control to
+# the user instead of forcing again.
+#
+# Same shape as STEP_BUDGET for the ReAct loop — a hard cap that
+# prevents runaway loops when the agent genuinely can't complete
+# some task. Tune down if forced continuations are wasting spend;
+# tune up if you're doing genuinely long multi-step work and hitting
+# the cap prematurely.
+RALPH_MAX_CONTINUATIONS: int = 10
+
+# The synthetic user message injected when Ralph forces continuation.
+# Chosen to be minimal — the agent already sees the plan via
+# session-start injection, so &quot;continue&quot; is enough to kick off the
+# next ReAct loop iteration.
+RALPH_CONTINUATION_PROMPT: str = &quot;continue&quot;
+
+# Model used for Ralph's semantic evaluation. Same as MODEL by default;
+# separated in case you want to use a cheaper/faster model for
+# evaluation (the semantic check is a short, structured call — a
+# smaller model often works fine here).
+RALPH_EVAL_MODEL: str = MODEL
+
+# Prompt for the semantic evaluator. Structured output (DONE / NOT_DONE
+# prefix) makes Ralph's parsing trivial.
+RALPH_EVAL_PROMPT: str = &quot;&quot;&quot;You are evaluating whether an agent has completed a user's task.
+
+Original user goal:
+{goal}
+
+Current plan state (from plan.md):
+{plan}
+
+Recent conversation summary:
+{recent_summary}
+
+Has the goal been met? Answer with exactly one of:
+- &quot;DONE: &lt;one-sentence reason&gt;&quot; if the goal is fully satisfied
+- &quot;NOT_DONE: &lt;one-sentence reason&gt;&quot; if meaningful work remains
+
+Be strict — if the agent's work is partial, incomplete, unverified, or if
+there are open plan items that haven't been addressed, answer NOT_DONE.&quot;&quot;&quot;
+</code></pre>
+<hr />
+<h2 id="7-the-ralph-loop-the-code">7. The Ralph loop: the code</h2>
+<h3 id="the-module">The module</h3>
+<pre><code class="language-python">&quot;&quot;&quot;Ralph loop: detect polite agent stops mid-task, evaluate whether the
+goal is met, force continuation in a fresh context if work remains.
+
+Two-stage evaluation:
+1. Cheap check — does plan.md have open items? If yes, work remains.
+2. Expensive check — semantic evaluation via model call. Catches the
+   &quot;plan looks done but the goal isn't&quot; case.
+
+When Ralph decides to force continuation, it doesn't just inject a
+message — it clears the context entirely, re-runs session-start
+bootstrap (which loads plan.md and AGENTS.md), and injects a synthetic
+'continue' user message. The persistent state survives; the polluted
+context does not.
+&quot;&quot;&quot;
+
+from harness.config import (
+    RALPH_MAX_CONTINUATIONS,
+    RALPH_EVAL_MODEL,
+    RALPH_EVAL_PROMPT,
+)
+from harness.planning import has_open_items, load_plan_for_injection
+
+
+def _summarize_recent(messages: list, max_chars: int = 2000) -&gt; str:
+    &quot;&quot;&quot;Produce a compact summary of the last few turns for Ralph's semantic check.
+
+    Not a full compaction — just enough context for the evaluator to judge
+    whether the goal was met. Takes the last N assistant messages and
+    truncates.
+    &quot;&quot;&quot;
+    # Grab the last few assistant messages — they contain the agent's
+    # claimed work. Skip tool results (too verbose for this purpose).
+    assistant_texts = []
+    for msg in reversed(messages):
+        role = msg.get(&quot;role&quot;) if isinstance(msg, dict) else getattr(msg, &quot;role&quot;, None)
+        content = msg.get(&quot;content&quot;) if isinstance(msg, dict) else getattr(msg, &quot;content&quot;, None)
+        if role == &quot;assistant&quot; and content:
+            assistant_texts.append(content)
+            if len(assistant_texts) &gt;= 3:
+                break
+
+    combined = &quot;\n---\n&quot;.join(reversed(assistant_texts))
+    if len(combined) &gt; max_chars:
+        combined = combined[:max_chars] + &quot;\n[truncated]&quot;
+    return combined or &quot;(no recent assistant messages)&quot;
+
+
+def _semantic_check(client, goal: str, messages: list) -&gt; tuple[bool, str]:
+    &quot;&quot;&quot;Ask the model whether the goal has been met.
+
+    Returns (is_done, reason). Reason is for logging/debugging.
+    &quot;&quot;&quot;
+    plan = load_plan_for_injection() or &quot;(no plan)&quot;
+    recent_summary = _summarize_recent(messages)
+
+    prompt = RALPH_EVAL_PROMPT.format(
+        goal=goal,
+        plan=plan,
+        recent_summary=recent_summary,
+    )
+
+    response = client.chat.completions.create(
+        model=RALPH_EVAL_MODEL,
+        messages=[{&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: prompt}],
+    )
+
+    answer = (response.choices[0].message.content or &quot;&quot;).strip()
+
+    if answer.startswith(&quot;DONE:&quot;):
+        return True, answer[len(&quot;DONE:&quot;):].strip()
+    if answer.startswith(&quot;NOT_DONE:&quot;):
+        return False, answer[len(&quot;NOT_DONE:&quot;):].strip()
+
+    # Unexpected format — treat as done to avoid looping on parse failures.
+    # Log the anomaly so it can be diagnosed.
+    print(f&quot;[Ralph] Unexpected eval response format: {answer[:200]!r}. Treating as DONE.&quot;)
+    return True, &quot;eval response malformed&quot;
+
+
+def is_goal_met(client, goal: str, messages: list) -&gt; tuple[bool, str]:
+    &quot;&quot;&quot;Two-stage evaluation: plan-check first, semantic check second.
+
+    Returns (is_done, reason). Reason is for logging/debugging.
+    &quot;&quot;&quot;
+    # Stage 1: cheap check. If plan.md has open items, we're definitely
+    # not done — no need for the model call.
+    if has_open_items():
+        return False, &quot;plan.md has open items&quot;
+
+    # Stage 2: expensive check. Plan claims completion; verify semantically.
+    return _semantic_check(client, goal, messages)
+
+
+def should_fire(goal: str | None) -&gt; bool:
+    &quot;&quot;&quot;Ralph fires only when explicitly invoked via /ralph AND when a
+    substantive user goal has been captured.
+
+    In the user-invoked design, the gate isn't plan.md existence — it's
+    whether Ralph was actually asked to run. This function is called
+    from the /ralph command handler in agent.py to guard against the
+    edge case where the user typed /ralph with no prior task.
+
+    The plan.md existence check happens in the command handler (which
+    refuses invocation entirely if no plan exists), not here.
+    &quot;&quot;&quot;
+    return goal is not None
+
+
+def build_no_plan_refusal() -&gt; str:
+    &quot;&quot;&quot;Message shown when /ralph is invoked but plan.md doesn't exist.&quot;&quot;&quot;
+    return (
+        &quot;[Ralph] No plan.md exists — invoke /ralph only after a plan has &quot;
+        &quot;been created. Ask the agent to draw up a detailed plan first, &quot;
+        &quot;then re-invoke.&quot;
+    )
+
+
+def build_no_goal_refusal() -&gt; str:
+    &quot;&quot;&quot;Message shown when /ralph is invoked with no prior substantive input.&quot;&quot;&quot;
+    return (
+        &quot;[Ralph] No task in flight — send the agent a real task first, &quot;
+        &quot;then invoke /ralph to have it drive the task to completion.&quot;
+    )
+
+
+def build_continuation_notice(iteration: int, reason: str) -&gt; str:
+    &quot;&quot;&quot;The user-visible message printed when Ralph forces a continuation.&quot;&quot;&quot;
+    return (
+        f&quot;[Ralph continuation #{iteration}] Agent stopped but work remains. &quot;
+        f&quot;Reason: {reason}. Restarting session with fresh context and continuing.&quot;
+    )
+
+
+def build_cap_hit_notice(max_continuations: int) -&gt; str:
+    &quot;&quot;&quot;The user-visible message printed when Ralph hits the continuation cap.&quot;&quot;&quot;
+    return (
+        f&quot;[Ralph] Continuation cap ({max_continuations}) reached. Work still &quot;
+        f&quot;appears to remain — please investigate before continuing. The agent &quot;
+        f&quot;may be stuck in a loop it can't resolve, or the goal may be &quot;
+        f&quot;underspecified. Check plan.md and recent output.&quot;
+    )
+</code></pre>
+<ul>
+<li><strong><code>_summarize_recent</code></strong> takes up to three recent assistant texts, skipping tool output, and cuts the result to 2,000 characters.</li>
+<li><strong><code>_semantic_check</code></strong> makes one model call and reads a <code>DONE:</code> or <code>NOT_DONE:</code> prefix.</li>
+<li><strong><code>is_goal_met</code></strong> runs the plan check, then the semantic check.</li>
+<li><strong><code>should_fire</code></strong> is a leftover from a refactor and now only checks that a goal exists. The instructor says so himself.</li>
+<li>The remaining functions only build messages.</li>
+</ul>
+<h3 id="refactoring-the-agent-file">Refactoring the agent file</h3>
+<p>To let Ralph rerun the loop, the instructor extracted two helpers from <code>run()</code>. The same helper now builds the starting messages for a new session and for a Ralph restart, so the two cannot drift apart.</p>
+<pre><code class="language-python"># &lt;---- NEW HELPER
+def _build_initial_messages() -&gt; list[dict]:                              
+    &quot;&quot;&quot;Build the messages list for a fresh session.
+
+    Contains: system prompt, AGENTS.md, and (if it exists) plan.md.
+    Called once at session start by run(), and once per forced
+    continuation by the /ralph command handler.
+
+    Extracted so the two callers share exactly the same bootstrap —
+    no drift between &quot;start of session&quot; and &quot;Ralph reset.&quot;
+    &quot;&quot;&quot;
+    agents_md = load_agents_md()
+
+    messages = [
+        {&quot;role&quot;: &quot;system&quot;, &quot;content&quot;: SYSTEM_PROMPT},
+        {&quot;role&quot;: &quot;system&quot;, &quot;content&quot;: agents_md},
+    ]
+
+    # Session-start plan injection (from 8.2).
+    plan_content = load_plan_for_injection()
+    if plan_content is not None:
+        messages.append({
+            &quot;role&quot;: &quot;system&quot;,
+            &quot;content&quot;: f&quot;## Current plan (from workspace/plan.md)\n\n{plan_content}&quot;,
+        })
+        print(f&quot;[Loaded plan.md into context: {len(plan_content):,} chars]&quot;)
+
+    return messages
+
+# &lt;---- NEW HELPER
+def _run_react_loop(client, messages: list, compactor: Compactor):        
+    &quot;&quot;&quot;Run the ReAct loop until a polite stop or step budget hit.
+
+    Returns the final assistant message. Does NOT print the message —
+    the caller does that, so the caller controls when 'agent &gt; ...'
+    appears relative to Ralph decisions.
+
+    Extracted from the inline loop that lived in run() so /ralph can
+    invoke it repeatedly across forced continuations.
+
+    Terminates when either:
+      (a) the model emits a text response with no tool calls, or
+      (b) STEP_BUDGET rounds pass and the harness forces a summary.
+    &quot;&quot;&quot;
+    step_count = 0
+    while True:
+        response = client.chat.completions.create(
+            model=MODEL,
+            messages=messages,
+            tools=registry.get_schemas(),
+        )
+        if response.usage:
+            compactor.record_token_usage(response.usage.prompt_tokens)
+
+        message = response.choices[0].message
+
+        # Polite stop: no tool calls, model produced text.
+        if not message.tool_calls:
+            return message
+
+        # Step budget hit: force a summary and return the summary message.
+        if step_count &gt;= STEP_BUDGET:
+            messages.append({&quot;role&quot;: &quot;system&quot;, &quot;content&quot;: BUDGET_HIT_MESSAGE})
+            summary_response = client.chat.completions.create(
+                model=MODEL,
+                messages=messages,
+                tools=registry.get_schemas(),
+                tool_choice=&quot;none&quot;,
+            )
+            if summary_response.usage:
+                compactor.record_token_usage(summary_response.usage.prompt_tokens)
+            return summary_response.choices[0].message
+
+        # Continue: append the tool_calls message, dispatch each call, append results.
+        messages.append(message)
+        for call in message.tool_calls:
+            arguments = json.loads(call.function.arguments)
+            result = registry.dispatch(call.function.name, arguments)
+            messages.append({
+                &quot;role&quot;: &quot;tool&quot;,
+                &quot;tool_call_id&quot;: call.id,
+                &quot;content&quot;: result,
+            })
+        step_count += 1
+
+# &lt;---- NEW HELPER
+def _run_ralph(client, messages, compactor, goal, continuation_prompt):   
+    &quot;&quot;&quot;Run Ralph until the goal is met or the continuation cap is hit.
+
+    Called by the /ralph command handler. Each iteration:
+    1. Runs the ReAct loop
+    2. Prints the assistant response
+    3. Evaluates whether the goal is met (plan-check + semantic check)
+    4. If not met, rebuilds context from scratch and injects the
+       continuation prompt as a fresh user message
+
+    Guarantees clean handoff back to the caller — the caller can
+    resume the normal REPL loop without any leftover Ralph state.
+    &quot;&quot;&quot;
+    continuation_count = 0
+    while True:
+        # Run one full ReAct loop cycle.
+        message = _run_react_loop(client, messages, compactor)
+
+        # Guard against empty content (from 3.3, unchanged discipline).
+        if not message.content:
+            raise RuntimeError(
+                &quot;Loop terminated but message.content is empty. &quot;
+                &quot;This shouldn't happen — check the API response and the &quot;
+                &quot;termination logic.&quot;
+            )
+
+        assistant_text = message.content
+        messages.append({&quot;role&quot;: &quot;assistant&quot;, &quot;content&quot;: assistant_text})
+        print(f&quot;\nagent &gt; {assistant_text}\n&quot;)
+
+        # Evaluate whether the goal is met.
+        is_done, reason = is_goal_met(client, goal, messages)
+        if is_done:
+            print(f&quot;[Ralph] Goal met: {reason}&quot;)
+            return
+
+        # Not done — force continuation, subject to the cap.
+        continuation_count += 1
+        if continuation_count &gt; RALPH_MAX_CONTINUATIONS:
+            print(build_cap_hit_notice(RALPH_MAX_CONTINUATIONS))
+            return
+
+        print(build_continuation_notice(continuation_count, reason))
+
+        # Rebuild context from scratch — attention reset.
+        # Persistent state (plan.md, AGENTS.md) survives via
+        # _build_initial_messages. Inject the continuation prompt
+        # (either the default or the user's override) as a user message.
+        messages.clear()
+        messages.extend(_build_initial_messages())
+        messages.append({&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: continuation_prompt})
+
+</code></pre>
+<pre><code class="language-python">    try:
+        messages = _build_initial_messages()
+
+        # Track turns since the last planning reminder was fired.
+        # (from 8.2, unchanged)
+        turns_since_reminder = 0
+
+        # &lt;---- NEW SESSION STATE
+
+        # Track the most recent substantive user input.                   
+        # Used as the goal when /ralph is invoked. Non-command user
+        # messages update this; command messages (/ralph, /compact,
+        # quit, exit) do not. Starts as None — /ralph is refused
+        # until a real task has been sent.
+        last_substantive_input: str | None = None
+
+        print(
+            &quot;Agent ready. Type 'quit' or 'exit' to leave. &quot;
+            &quot;Type /compact to force compaction. &quot;
+            &quot;Type /ralph [instruction] to hand execution to the Ralph loop.\n&quot;
+        )
+</code></pre>
+<h3 id="the-ralph-command">The <code>/ralph</code> command</h3>
+<pre><code class="language-python">            # &lt;---- NEW BLOCK
+
+            # /ralph command handling.                                    
+            # Syntax:
+            #   /ralph               -&gt; use default continuation prompt
+            #   /ralph &lt;instruction&gt; -&gt; use &lt;instruction&gt; as continuation prompt
+            #
+            # Refuses in two cases:
+            #   (a) no plan.md exists (need a plan for the fast-path check)
+            #   (b) no substantive input has been sent (no goal to evaluate against)
+            if user_input == &quot;/ralph&quot; or user_input.startswith(&quot;/ralph &quot;):
+                # Guard 1: refuse if no plan exists.
+                if load_plan_for_injection() is None:
+                    print(build_no_plan_refusal())
+                    continue
+
+                # Guard 2: refuse if no substantive input to serve as goal.
+                if not ralph_should_fire(last_substantive_input):
+                    print(build_no_goal_refusal())
+                    continue
+
+                # Parse optional per-invocation continuation prompt.
+                if user_input == &quot;/ralph&quot;:
+                    continuation_prompt = RALPH_CONTINUATION_PROMPT
+                else:
+                    continuation_prompt = user_input[len(&quot;/ralph &quot;):].strip()
+                    if not continuation_prompt:
+                        continuation_prompt = RALPH_CONTINUATION_PROMPT
+
+                # Hand execution to Ralph. This runs the ReAct loop
+                # repeatedly with forced continuations until the goal
+                # is met or the cap is hit. Uses last_substantive_input
+                # as the goal — the plan.md contents are read fresh
+                # inside is_goal_met each iteration.
+                _run_ralph(
+                    client,
+                    messages,
+                    compactor,
+                    goal=last_substantive_input,
+                    continuation_prompt=continuation_prompt,
+                )
+                continue
+
+            # &lt;---- MODIFIED (added last_substantive_input tracking)
+            # 3. Regular user input (not a command).                      
+            # Update last_substantive_input so /ralph can use it as goal.
+            last_substantive_input = user_input
+            messages.append({&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: user_input})
+</code></pre>
+<pre><code class="language-python">            # Fire the planning reminder if the interval has elapsed AND
+            # plan.md has open items.
+            # (from 8.2, unchanged)
+            turns_since_reminder += 1
+            if turns_since_reminder &gt;= PLAN_REMINDER_INTERVAL and has_open_items():
+                messages.append({&quot;role&quot;: &quot;system&quot;, &quot;content&quot;: build_reminder_message()})
+                print(f&quot;[Planning reminder injected — {turns_since_reminder} turns since last]&quot;)
+                turns_since_reminder = 0
+
+            # &lt;---- MODIFIED (was ~30 lines of inline ReAct code; now delegates to _run_react_loop)
+            # Run one ReAct loop cycle for this turn.                     
+            # Behavior is unchanged from 8.2 — same tool dispatch, same
+            # step budget handling, same token accounting. The loop just
+            # lives in a helper now so /ralph can invoke it repeatedly.
+            message = _run_react_loop(client, messages, compactor)
+
+            # Guard against empty content (from 3.3, unchanged discipline).
+            if not message.content:
+                raise RuntimeError(
+                    &quot;Loop terminated but message.content is empty. &quot;
+                    &quot;This shouldn't happen — check the API response and the &quot;
+                    &quot;termination logic.&quot;
+                )
+
+            assistant_text = message.content
+            messages.append({&quot;role&quot;: &quot;assistant&quot;, &quot;content&quot;: assistant_text})
+            print(f&quot;\nagent &gt; {assistant_text}\n&quot;)
+
+    finally:
+        # Tear down the sandbox no matter how run() exits.
+        # (from 5.x, unchanged)
+        print(&quot;Stopping sandbox...&quot;)
+        sandbox.stop()
+        print(&quot;Sandbox stopped.&quot;)
+
+
+if __name__ == &quot;__main__&quot;:
+</code></pre>
+<p>Behaviours to notice:
+- <code>/ralph</code> is refused if there is no plan or no earlier task.
+- Text after <code>/ralph</code> becomes the continuation prompt, not the first message. See section 15 (item 1).
+- Normal turns update <code>last_substantive_input</code>; commands do not.</p>
+<hr />
+<h2 id="8-the-ralph-loop-seeing-it-work">8. The Ralph loop: seeing it work</h2>
+<table>
+<thead>
+<tr>
+<th>Step</th>
+<th>Result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Prompt</td>
+<td>A Flask blog API with user registration, token auth, posts, nested comments, validation, structured errors, a database, pinned requirements, pytest edge cases and a README, with "plan first, don't execute"</td>
+</tr>
+<tr>
+<td>Plan</td>
+<td>The agent produced a ten-task plan and stopped to ask for review</td>
+</tr>
+<tr>
+<td><code>/ralph now execute... don't ask for confirmation</code></td>
+<td>Ralph fired about six times (counted aloud by the instructor)</td>
+</tr>
+<tr>
+<td>End</td>
+<td>All tasks ticked, then a "goal met" message</td>
+</tr>
+<tr>
+<td>Evidence</td>
+<td>The instructor opened the generated models, routes, auth, tests and README</td>
+</tr>
+</tbody>
+</table>
+<p>The ten-task plan is the kind an agent can abandon at task four. Ralph kept it going to the end.</p>
+<p>Remember what this does not show: nothing here proves the generated tests pass. See section 15.</p>
+<hr />
+<h2 id="9-subagents-design">9. Subagents: design</h2>
+<p>A subagent is a child of the main agent with its own context, its own system prompt and a limited tool set. It does one task and returns a summary.</p>
+<table>
+<thead>
+<tr>
+<th>Decision</th>
+<th>Choice</th>
+<th>Reason</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Role</td>
+<td>Worker, not orchestrator</td>
+<td>Keep it simple</td>
+</tr>
+<tr>
+<td>Tools denied</td>
+<td><code>spawn_subagent</code>, <code>update_plan</code>, <code>remember</code></td>
+<td>No recursion, and the parent owns the plan and memory</td>
+</tr>
+<tr>
+<td>Workspace</td>
+<td><strong>Shared</strong> with the parent</td>
+<td>Simple. The instructor says Claude Code uses git worktrees when isolation is needed (his statement, not checked)</td>
+</tr>
+<tr>
+<td>Execution</td>
+<td><strong>Sequential</strong></td>
+<td>Avoids concurrency work. Running in a thread pool is left to you</td>
+</tr>
+<tr>
+<td>Prompt</td>
+<td>A short, dedicated worker prompt</td>
+<td>The parent prompt is large</td>
+</tr>
+<tr>
+<td>Mechanism size</td>
+<td>Thin: no compaction, no planning of its own</td>
+<td>Syncing a full clone is hard</td>
+</tr>
+<tr>
+<td>Budget</td>
+<td>15 tool rounds (the parent has 25)</td>
+<td>A bigger task should have been split</td>
+</tr>
+<tr>
+<td>Logs</td>
+<td>One JSONL file per subagent</td>
+<td>Inspect what happened after the fact</td>
+</tr>
+<tr>
+<td>Parent guidance</td>
+<td>One system-prompt rule: delegate independent tasks, do dependent ones yourself</td>
+<td>Soft constraint</td>
+</tr>
+</tbody>
+</table>
+<h3 id="configuration_2">Configuration</h3>
+<pre><code class="language-python"># -- Subagent spawning --    
+# Step budget for subagents. Deliberately smaller than the parent's
+# STEP_BUDGET (25) — subagents doing one focused task shouldn't need
+# many rounds. If a subagent hits this cap, its task was likely too
+# large and should have been broken into smaller subtasks by the
+# parent's decomposition.
+SUBAGENT_STEP_BUDGET: int = 15
+
+# Default set of tool names exposed to subagents. Excludes:
+#   - spawn_subagent (no recursive spawning)
+#   - update_plan (parent owns the plan)
+#   - remember (parent owns memory)
+#
+# Individual spawn_subagent() calls can override this via the `tools`
+# parameter for tasks that need a narrower set.
+SUBAGENT_DEFAULT_TOOLS: list[str] = [
+    &quot;read&quot;, &quot;write&quot;, &quot;list&quot;, &quot;mkdir&quot;, &quot;delete&quot;,
+    &quot;git_status&quot;, &quot;git_diff&quot;, &quot;git_add&quot;, &quot;git_commit&quot;, &quot;git_log&quot;, &quot;git_checkout&quot;,
+    &quot;bash&quot;,
+    &quot;web_search&quot;,
+    &quot;recall&quot;,
+]
+
+# Directory where per-subagent execution logs are written. Each
+# subagent gets its own JSONL file containing the full messages
+# list — for post-hoc inspection when a subagent's summary needs
+# to be debugged.
+SUBAGENT_LOG_DIR: Path = Path(&quot;.harness/subagents&quot;).resolve()
+</code></pre>
+<h3 id="the-worker-prompt">The worker prompt</h3>
+<pre><code class="language-text">You are a focused worker agent. You've been delegated one specific task
+by an orchestrating parent agent. Your job is to complete the task and
+return a concise summary of what you did.
+
+## Your task
+
+The task will be given to you as the first (and only) user message.
+Read it carefully, then execute. Do not ask for clarification — if
+the task is ambiguous, make a reasonable interpretation and proceed.
+The parent agent will handle any correction needed.
+
+## Tool usage
+
+You have a subset of the full toolset — enough for the task at hand.
+If you find yourself wishing for a tool you don't have (like
+`update_plan` or `spawn_subagent`), that's a signal your task was
+scoped too broadly. Complete what you can and report the limitation
+in your summary.
+
+Tool output handling:
+- Large tool outputs may be offloaded to `.tool_outputs/*.txt` files.
+  Use `read()` on the marker path when you need the full content.
+- Do NOT use `recall()` to look up information from a previous tool
+  call in this session. `recall()` only searches the project knowledge
+  corpus.
+
+## Finishing
+
+When your task is complete, produce a concise summary as your final
+response. The parent will use your summary as the tool result — so
+be specific about what you accomplished, what files you touched, and
+any decisions you made that the parent should know about. Keep it
+under a paragraph unless the task genuinely needs more.
+
+Do not offer to do more work, ask for the next task, or wait for
+confirmation. Complete → summarize → done.
+</code></pre>
+<hr />
+<h2 id="10-subagents-the-code">10. Subagents: the code</h2>
+<pre><code class="language-python">&quot;&quot;&quot;Subagent spawning: the parent agent delegates independent subtasks
+to child agents with isolated context, shared sandbox, and a subset
+of tools.
+
+Each subagent runs its own ReAct loop against the shared workspace,
+produces a summary string, and terminates. The parent gets the summary
+as a tool result — never sees the subagent's tool calls or intermediate
+reasoning.
+
+Subagents deliberately lack: spawn_subagent (no recursion),
+update_plan (parent owns the plan), remember (parent owns memory).
+&quot;&quot;&quot;
+
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+from dotenv import load_dotenv
+from openai import OpenAI
+
+# Load .env before any module-level OpenAI() instantiation. This module
+# is imported by harness/tools/__init__.py before agent.py's own
+# load_dotenv() runs — so we can't rely on the entrypoint having loaded
+# env for us. Idempotent: safe to call even if agent.py already loaded it.
+load_dotenv()
+
+from harness.config import (
+    MODEL,
+    SUBAGENT_STEP_BUDGET,
+    SUBAGENT_DEFAULT_TOOLS,
+    SUBAGENT_LOG_DIR,
+)
+from harness.tools import registry
+from harness.tools.registry import tool
+
+# Loaded once at module import — same pattern as the parent's SYSTEM_PROMPT.
+SUBAGENT_SYSTEM_PROMPT = (
+    Path(__file__).parent / &quot;prompts&quot; / &quot;subagent.txt&quot;
+).read_text()
+
+# The synthetic system message injected when a subagent hits its step budget.
+# Same shape as the parent's BUDGET_HIT_MESSAGE but scoped to worker context.
+SUBAGENT_BUDGET_HIT_MESSAGE = &quot;&quot;&quot;\
+You've reached the step budget for this subagent task ({budget} tool
+calls). Do not make any more tool calls. Instead, produce your summary
+now: describe what you accomplished, what files you touched, and what
+remains incomplete. Your summary will be returned to the parent agent.
+&quot;&quot;&quot;
+
+
+def _now_iso() -&gt; str:
+    &quot;&quot;&quot;UTC timestamp in ISO-8601 for log entries and filenames.&quot;&quot;&quot;
+    return datetime.now(timezone.utc).strftime(&quot;%Y-%m-%dT%H-%M-%SZ&quot;)
+
+
+def _slugify(text: str, max_len: int = 30) -&gt; str:
+    &quot;&quot;&quot;Turn arbitrary task text into a filesystem-safe slug.&quot;&quot;&quot;
+    # Keep only alphanumerics and spaces; collapse whitespace to hyphens.
+    safe = &quot;&quot;.join(c if c.isalnum() or c.isspace() else &quot; &quot; for c in text)
+    safe = &quot;-&quot;.join(safe.split())
+    return safe[:max_len].lower() or &quot;task&quot;
+
+
+def _write_execution_log(task: str, messages: list) -&gt; Path:
+    &quot;&quot;&quot;Write the subagent's full messages list to .harness/subagents/{...}.jsonl.
+
+    Returns the path for inclusion in the parent-visible summary — students
+    can inspect the log to see exactly what the subagent did.
+    &quot;&quot;&quot;
+    SUBAGENT_LOG_DIR.mkdir(parents=True, exist_ok=True)
+    filename = f&quot;{_now_iso()}_{_slugify(task)}.jsonl&quot;
+    path = SUBAGENT_LOG_DIR / filename
+
+    with path.open(&quot;w&quot;) as f:
+        for msg in messages:
+            # Serialize each message. Handle both dict and pydantic-object
+            # shapes (same defensive pattern as the Compactor from 7.2).
+            if isinstance(msg, dict):
+                f.write(json.dumps(msg) + &quot;\n&quot;)
+            else:
+                # Pydantic model — use .model_dump() to get a plain dict.
+                f.write(json.dumps(msg.model_dump()) + &quot;\n&quot;)
+
+    return path
+
+
+def _get_subagent_tool_schemas(tool_names: list[str]) -&gt; list[dict]:
+    &quot;&quot;&quot;Filter the full registry down to only the specified tool names.
+
+    The registry has all tools registered; subagents get to see only
+    the subset we expose. This is the mechanism that prevents subagents
+    from calling spawn_subagent, update_plan, or remember — those tools
+    exist but simply aren't in the subagent's schemas list.
+    &quot;&quot;&quot;
+    all_schemas = registry.get_schemas()
+    return [s for s in all_schemas if s[&quot;function&quot;][&quot;name&quot;] in tool_names]
+
+
+def _run_subagent_react_loop(
+    client: OpenAI,
+    messages: list,
+    tool_schemas: list[dict],
+    tool_names: set[str],
+) -&gt; str:
+    &quot;&quot;&quot;Run the ReAct loop for a subagent. Returns the final summary text.
+
+    Similar to the parent's _run_react_loop from 8.3, but:
+    - Uses SUBAGENT_STEP_BUDGET (smaller cap)
+    - Only dispatches tools in tool_names (subagent's restricted set)
+    - Returns the assistant's final text directly, not the message object
+    &quot;&quot;&quot;
+    step_count = 0
+    while True:
+        response = client.chat.completions.create(
+            model=MODEL,
+            messages=messages,
+            tools=tool_schemas,
+        )
+        message = response.choices[0].message
+
+        # Polite stop — subagent has produced its summary.
+        if not message.tool_calls:
+            summary = message.content or &quot;&quot;
+            # Append the summary to messages so the execution log
+            # contains the complete trajectory (including the final
+            # response the parent will see).
+            messages.append({&quot;role&quot;: &quot;assistant&quot;, &quot;content&quot;: summary})
+            return summary
+
+        # Step budget hit — force a summary and return it.
+        if step_count &gt;= SUBAGENT_STEP_BUDGET:
+            messages.append({
+                &quot;role&quot;: &quot;system&quot;,
+                &quot;content&quot;: SUBAGENT_BUDGET_HIT_MESSAGE.format(
+                    budget=SUBAGENT_STEP_BUDGET
+                ),
+            })
+            summary_response = client.chat.completions.create(
+                model=MODEL,
+                messages=messages,
+                tools=tool_schemas,
+                tool_choice=&quot;none&quot;,
+            )
+            summary = summary_response.choices[0].message.content or &quot;&quot;
+            # Append the summary so the log contains the complete trajectory.
+            messages.append({&quot;role&quot;: &quot;assistant&quot;, &quot;content&quot;: summary})
+            return summary
+
+        # Continue: append the message, dispatch each tool call, append results.
+        messages.append(message)
+        for call in message.tool_calls:
+            # Extra guard: even though tool_schemas is filtered, defense in
+            # depth — if the model somehow calls a tool not in tool_names,
+            # return an error rather than dispatching it. This prevents any
+            # bug in the schema filter from allowing recursion.
+            if call.function.name not in tool_names:
+                messages.append({
+                    &quot;role&quot;: &quot;tool&quot;,
+                    &quot;tool_call_id&quot;: call.id,
+                    &quot;content&quot;: (
+                        f&quot;[error] Tool '{call.function.name}' is not &quot;
+                        f&quot;available to subagents. Available tools: &quot;
+                        f&quot;{sorted(tool_names)}&quot;
+                    ),
+                })
+                continue
+
+            arguments = json.loads(call.function.arguments)
+            result = registry.dispatch(call.function.name, arguments)
+            messages.append({
+                &quot;role&quot;: &quot;tool&quot;,
+                &quot;tool_call_id&quot;: call.id,
+                &quot;content&quot;: result,
+            })
+        step_count += 1
+
+
+# Client is instantiated fresh per spawn_subagent call. Sharing the
+# parent's client would work too, but instantiation is cheap and this
+# keeps the subagent's execution self-contained.
+_client = OpenAI()
+
+
+@tool
+def spawn_subagent(task: str, tools: list[str] | None = None) -&gt; str:
+    &quot;&quot;&quot;Delegate a scoped subtask to a subagent with isolated context.
+
+    The subagent runs in the same sandbox and workspace as the parent
+    (so files, git state, and environment are shared) but with its own
+    conversation context. The subagent completes the task and returns
+    a summary string, which becomes this tool's result.
+
+    Use this for plan tasks that are genuinely independent — no shared
+    state with other subtasks, no ordering constraints. For tasks that
+    need integrated context (e.g., &quot;given what you learned from the
+    previous task, now do X&quot;), execute them yourself instead.
+
+    Args:
+        task: A scoped description of what the subagent should do.
+            This becomes the subagent's initial user message and its
+            entire knowledge of the goal — be specific and complete.
+        tools: Optional list of tool names to expose to the subagent.
+            Defaults to the standard working subset (filesystem, git,
+            bash, web_search, recall). Override when a task needs a
+            narrower set — e.g., [&quot;web_search&quot;, &quot;recall&quot;] for pure
+            research subtasks.
+
+    Returns:
+        The subagent's final summary as a plain string.
+    &quot;&quot;&quot;
+    # Resolve the tool list — either the caller's override or the default.
+    tool_names = tools if tools is not None else SUBAGENT_DEFAULT_TOOLS
+    tool_schemas = _get_subagent_tool_schemas(tool_names)
+
+    # Bootstrap the subagent's messages: subagent-specific system prompt +
+    # the task as the initial user message. No AGENTS.md, no plan.md —
+    # the subagent is scoped to its one task.
+    messages = [
+        {&quot;role&quot;: &quot;system&quot;, &quot;content&quot;: SUBAGENT_SYSTEM_PROMPT},
+        {&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: task},
+    ]
+
+    print(f&quot;[Subagent spawning: {_slugify(task, max_len=60)}]&quot;)
+
+    try:
+        # Run the subagent's ReAct loop to completion.
+        summary = _run_subagent_react_loop(
+            _client, messages, tool_schemas, set(tool_names)
+        )
+
+        # Persist the execution log for post-hoc inspection.
+        log_path = _write_execution_log(task, messages)
+
+        step_count = sum(
+            1 for m in messages
+            if (isinstance(m, dict) and m.get(&quot;role&quot;) == &quot;tool&quot;)
+               or (not isinstance(m, dict) and getattr(m, &quot;role&quot;, None) == &quot;tool&quot;)
+        )
+        print(f&quot;[Subagent completed: {step_count} tool calls, log at {log_path}]&quot;)
+
+        return summary
+
+    except Exception as e:
+        # Any exception during subagent execution — API error, tool
+        # dispatch failure, etc. — surfaces to the parent as an error
+        # string rather than crashing the parent's session.
+        print(f&quot;[Subagent failed: {e}]&quot;)
+        return f&quot;[error] Subagent failed with exception: {e}&quot;
+</code></pre>
+<p>Walkthrough:
+- <strong><code>_get_subagent_tool_schemas</code></strong> filters the registry, so the model only sees allowed tools. A second guard in the loop refuses a call to any tool outside the allowed set.
+- <strong>The loop mirrors the parent's loop</strong> but returns text, uses the smaller budget and appends its final answer so the log is complete.
+- <strong><code>spawn_subagent</code></strong> builds a two-message start (worker prompt and the task), runs the loop, writes the log and returns the summary as the tool result.
+- <strong>Failures become strings.</strong> Any exception returns an error message instead of crashing the parent.</p>
+<h3 id="wiring-it-in">Wiring it in</h3>
+<pre><code class="language-python"># Re-export the registry for convenient `from harness.tools import registry`.
+from harness.tools.registry import registry
+
+# Import each tool module for its side effects (the @tool decorators run on import).
+# Add a new tool category? Add its import here.
+from harness.tools import filesystem  # noqa: F401 — imported for side effects
+
+from harness.tools import git  # noqa: F401
+
+from harness.tools import bash # noqa: F401
+
+from harness.tools import web_search    # noqa: F401 — imported for side effects
+
+from harness.rag import recall    # noqa: F401 — imported for side effects
+
+from harness.planning import update_plan
+
+from harness.subagents import spawn_subagent
+</code></pre>
+<pre><code class="language-text">- For plan tasks that are genuinely independent (no shared state with   
+  other subtasks, no ordering constraints, no cross-task dependencies),
+  spawn a subagent to handle each rather than doing them sequentially
+  in your own context. This keeps your context lean and lets each task
+  run with fresh attention. For tasks that DO have dependencies (e.g.,
+  &quot;given what you learned from the previous task...&quot;), execute them
+  yourself in-context.
+</code></pre>
+<hr />
+<h2 id="11-subagents-seeing-it-work">11. Subagents: seeing it work</h2>
+<table>
+<thead>
+<tr>
+<th>Step</th>
+<th>Result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Prompt</td>
+<td>Three independent technical evaluations (Kubernetes, GraphQL, event sourcing), plan first, don't execute yet</td>
+</tr>
+<tr>
+<td>Plan</td>
+<td>Three tasks</td>
+</tr>
+<tr>
+<td><code>/ralph now execute... each evaluation is independent</code></td>
+<td>The agent spawned three subagents one after another and ticked the plan, adding short notes</td>
+</tr>
+<tr>
+<td>Logs</td>
+<td>The instructor opened the three JSONL logs under <code>.harness/subagents</code></td>
+</tr>
+</tbody>
+</table>
+<p>The parent never saw the research steps, only three summaries. The instructor was briefly unsure the agent would delegate, because it updated the plan first. It did delegate.</p>
+<hr />
+<h2 id="12-the-workshop-an-e-commerce-api">12. The workshop: an e-commerce API</h2>
+<p>Lecture 48 is a text page linking to a workshop file in the repository. I read the file; I did not run it.</p>
+<p><strong>The task.</strong> Build an e-commerce API: users with token auth, admin-only product management, orders that check and deduct stock, no payments, tests with at least four edge cases, pinned requirements and a README.</p>
+<p><strong>Main run</strong>
+1. Ask for a plan only, and review it. Expect eight to twelve tasks. Push back if tasks are too coarse or too tiny.
+2. Run <code>/ralph now execute, several tasks are independent</code>.
+3. Expect 5 to 15 minutes and roughly 3 to 10 continuations.</p>
+<p><strong>Inspect five artifacts:</strong> the final <code>plan.md</code> (the log and notes), the subagent logs, the offloaded outputs folder, the compaction log, and the built project (run its tests).</p>
+<p><strong>Ablations</strong>
+- Same task, but tell the agent not to spawn subagents. Compare the parent's context size, compaction events, time and result quality.
+- Same task without <code>/ralph</code>, continuing by hand. Count your own turns.</p>
+<p><strong>Reflection questions:</strong> which mechanism did the most work; where did the model surprise you; when would you disable each; what if a subagent summary is wrong; what if the plan itself is wrong; which mechanism would you cut.</p>
+<p><strong>Takeaways from the workshop</strong>
+- The layers compose, with the earlier context mechanisms acting as safety nets.
+- Every mechanism has a cost, so the opt-in <code>/ralph</code> design matters.
+- Files on disk are the durable record, and debugging means reading them.
+- <strong>Ralph checks structure, not substance.</strong> It does not confirm that tests pass.
+- Behaviour varies between runs; the mechanisms rely on structural signals rather than exact model output.</p>
+<hr />
+<h2 id="13-final-code-state">13. Final code state</h2>
+<pre><code class="language-text">agent-harness/
+└── harness/
+    ├── config.py              # + PLAN_*, RALPH_*, SUBAGENT_*
+    ├── agent.py               # helpers, /ralph, reminder counter, plan injection
+    ├── planning.py            # plan file, update_plan, reminders
+    ├── ralph.py               # two-stage completion check
+    ├── subagents.py           # spawn_subagent
+    ├── prompts/
+    │   ├── system.txt         # + planning and delegation rules
+    │   └── subagent.txt       # worker prompt
+    └── tools/
+        ├── __init__.py        # + update_plan, spawn_subagent
+        └── filesystem.py      # write refuses plan.md
+</code></pre>
+<p>Runtime files: <code>workspace/plan.md</code> and <code>.harness/subagents/*.jsonl</code>.</p>
+<hr />
+<h2 id="14-design-decisions-and-trade-offs">14. Design decisions and trade-offs</h2>
+<table>
+<thead>
+<tr>
+<th>Decision</th>
+<th>Why</th>
+<th>Trade-off</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Plan in a file</td>
+<td>Survives sessions and context resets</td>
+<td>Lives in the shared workspace</td>
+</tr>
+<tr>
+<td>Strict format</td>
+<td>Reliable parsing</td>
+<td>Rigid, exact-match task names</td>
+</tr>
+<tr>
+<td>Harness reminders</td>
+<td>The model forgets bookkeeping</td>
+<td>Extra model turns, noise</td>
+</tr>
+<tr>
+<td>User-invoked Ralph</td>
+<td>Avoids regressions</td>
+<td>You must remember to use it</td>
+</tr>
+<tr>
+<td>Two-stage check</td>
+<td>Save the model call when open items exist</td>
+<td>Semantic step trusts the agent's own account</td>
+</tr>
+<tr>
+<td>Fresh context per continuation</td>
+<td>Resets attention</td>
+<td>Details not in files are lost</td>
+</tr>
+<tr>
+<td>Continuation cap</td>
+<td>Stops runaway loops</td>
+<td>May stop short of the goal</td>
+</tr>
+<tr>
+<td>Shared workspace for subagents</td>
+<td>Simple</td>
+<td>Subagents can overwrite each other's files</td>
+</tr>
+<tr>
+<td>Sequential subagents</td>
+<td>No concurrency problems</td>
+<td>No time saved</td>
+</tr>
+<tr>
+<td>Short worker prompt</td>
+<td>Focus</td>
+<td>Less guidance for edge cases</td>
+</tr>
+<tr>
+<td>Logs on success only</td>
+<td>Simple</td>
+<td>A crash loses the trajectory</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="15-limits-and-hardening-ideas-my-analysis">15. Limits and hardening ideas (my analysis)</h2>
+<blockquote>
+<p>From reading the code. I did not run it, so treat these as hypotheses to test.</p>
+</blockquote>
+<p><strong>Planning</strong>
+1. <strong>The reminder may not fire in a one-prompt demo.</strong> The counter increases once per user turn, not per model step, and the interval is 2. A single prompt gives a count of 1. The config comment says "assistant turns", which disagrees with the code.
+2. <strong>The status line never changes.</strong> The renderer always writes "in progress", and nothing deletes the plan when every task is done, although the lecture describes both.
+3. <strong>Blocked tasks count as open</strong>, so reminders (and Ralph) keep pushing on them.
+4. <strong>Exact-match names.</strong> A reworded task becomes a second task.
+5. <strong>The goal is the first task's text.</strong>
+6. <strong>An unused function.</strong> The empty-plan helper is never called.
+7. <strong>The injected plan is a snapshot.</strong> Later changes are visible only through tool results.</p>
+<p><strong>Ralph</strong>
+1. <strong>The typed instruction may not be sent first.</strong> <code>/ralph &lt;text&gt;</code> stores the text as the continuation prompt. The first loop runs on the existing history, which ends with the agent's earlier message. The text is sent only after the first "not done" verdict. This matches the demo, where Ralph fired once at the very start.
+2. <strong>The goal text can be misleading.</strong> After a plan-first request, the goal contains "don't start executing yet".
+3. <strong>Only the plan and files survive a restart.</strong> After clearing, the model sees the plan and <code>continue</code>, nothing else.
+4. <strong>The summary keeps the wrong end.</strong> It cuts the combined text from the end, so the newest of the three messages is the first to be lost.
+5. <strong>The evaluator call has no error handling.</strong>
+6. <strong>A blocked task burns the whole cap.</strong>
+7. <strong>A question to the user looks like unfinished work</strong>, the problem the instructor hit with an automatic version.
+8. <strong>Ralph does not run tests.</strong> It can accept a plausible claim.</p>
+<p><strong>Subagents</strong>
+1. <strong>The tool restriction can be bypassed.</strong> A tool list supplied by the model replaces the default list. If it passes the denied names, they are allowed. Intersect it with the default list instead.
+2. <strong>Unknown names are silently ignored.</strong> The subagent may end up with no tools.
+3. <strong>Shared files.</strong> Write, delete and checkout are all allowed on the same workspace.
+4. <strong>Failure loses the log.</strong> The log is written only after success. A malformed tool-argument string ends the subagent.
+5. <strong>No token accounting.</strong> The parent's compactor does not see child usage.
+6. <strong>Only the model setting.</strong> There is no separate subagent model, though the lecture suggests one.
+7. <strong>Summaries are unchecked.</strong> The parent trusts them.
+8. <strong>A long summary may be offloaded</strong> in the parent, because tool results go through the offloader.</p>
+<hr />
+<h2 id="16-exercises">16. Exercises</h2>
+<ol>
+<li><strong>Classify.</strong> For five agent failures you have seen, name the mode: decomposition, early stopping or incoherence.</li>
+<li><strong>Rewrite a bad plan.</strong> Take a 40-step plan and a 3-step plan for the same task. Produce a 8-to-10 task plan sliced by resource.</li>
+<li><strong>Read the format.</strong> Write by hand a plan file that the parser accepts, then one that it half-skips.</li>
+<li><strong>Test the reminder.</strong> Add a print in the counter and run one prompt and then three prompts. When does the reminder fire?</li>
+<li><strong>Fix item 2 above.</strong> Make the status line follow the checkboxes, and delete or archive the plan when all tasks are done.</li>
+<li><strong>Fuzzy matching.</strong> Allow a near-duplicate task name to update the existing task. What new failures does that cause?</li>
+<li><strong>Predict Ralph.</strong> For a ten-task plan, an agent that does two tasks per run, and a cap of 10, how many continuations occur?</li>
+<li><strong>Fix the first message.</strong> Make <code>/ralph &lt;text&gt;</code> send the text as the first user message. Does it change the demo?</li>
+<li><strong>Better goal.</strong> Capture the goal as the input that first created the plan. Compare to the existing rule on three conversations.</li>
+<li><strong>Evaluator test.</strong> Give the evaluator a falsely finished project. Does it say NOT_DONE? Try with the evidence of a failing test run added.</li>
+<li><strong>Add real verification.</strong> Add a third stage that runs the test command and only declares done on success.</li>
+<li><strong>Subagent bypass.</strong> Call the spawn tool with a tool list that names <code>update_plan</code>. Confirm the bypass, then fix it.</li>
+<li><strong>Collisions.</strong> Make two sequential subagents edit the same file. What happens? Design a worktree-style fix.</li>
+<li><strong>Parallel version.</strong> Run subagents in a thread pool. List what must now be synchronised.</li>
+<li><strong>Workshop ablations.</strong> Do the two ablations and write the numbers in a table.</li>
+<li><strong>Cut one.</strong> Decide which mechanism you would remove, and defend it.</li>
+</ol>
+<hr />
+<h2 id="17-revision-cards">17. Revision cards</h2>
+<p><strong>Q:</strong> How does long horizon differ from long context?
+<strong>A:</strong> Long context is about one session's window. Long horizon is about finishing big tasks, possibly across sessions.</p>
+<p><strong>Q:</strong> Name the three horizon failure modes.
+<strong>A:</strong> Decomposition failure, early stopping and incoherence.</p>
+<p><strong>Q:</strong> Give three kinds of decomposition failure.
+<strong>A:</strong> Under-decomposition, over-decomposition and wrong boundaries.</p>
+<p><strong>Q:</strong> Why does the plan live in a file?
+<strong>A:</strong> It survives session ends and context resets.</p>
+<p><strong>Q:</strong> Why a dedicated <code>update_plan</code> tool?
+<strong>A:</strong> The generic write tool cannot edit one section; the dedicated tool keeps a strict format and bootstraps the file.</p>
+<p><strong>Q:</strong> Who owns what in planning?
+<strong>A:</strong> The harness owns format, injection and reminders. The model owns when to plan and the decomposition.</p>
+<p><strong>Q:</strong> Why does the harness send plan reminders?
+<strong>A:</strong> Models tend to skip bookkeeping when it is only a prompt rule.</p>
+<p><strong>Q:</strong> What are the three plan statuses?
+<strong>A:</strong> <code>todo</code>, <code>done</code> and <code>blocked</code>.</p>
+<p><strong>Q:</strong> What does Ralph check first and why?
+<strong>A:</strong> Whether the plan has open items, because it needs no model call.</p>
+<p><strong>Q:</strong> What does Ralph's second check do?
+<strong>A:</strong> Asks a model whether the goal is truly met, answering <code>DONE</code> or <code>NOT_DONE</code>.</p>
+<p><strong>Q:</strong> Why is Ralph user-invoked?
+<strong>A:</strong> Automatic firing disturbed normal conversations and could loop on questions to the user.</p>
+<p><strong>Q:</strong> What happens on a forced continuation?
+<strong>A:</strong> The message list is cleared, rebuilt from the system prompt, <code>AGENTS.md</code> and the plan, and <code>continue</code> is injected.</p>
+<p><strong>Q:</strong> Why a continuation cap?
+<strong>A:</strong> To stop runaway loops when the agent cannot finish.</p>
+<p><strong>Q:</strong> What does Ralph not check?
+<strong>A:</strong> Whether the work actually works, such as tests passing.</p>
+<p><strong>Q:</strong> What is a subagent?
+<strong>A:</strong> A child agent with its own context, prompt and limited tools that returns a summary.</p>
+<p><strong>Q:</strong> Which tools do subagents lack by default?
+<strong>A:</strong> <code>spawn_subagent</code>, <code>update_plan</code> and <code>remember</code>.</p>
+<p><strong>Q:</strong> Why are subagents run one after another here?
+<strong>A:</strong> To avoid concurrency management; parallel running is possible but harder.</p>
+<p><strong>Q:</strong> What does the parent see of a subagent's work?
+<strong>A:</strong> Only the returned summary.</p>
+<p><strong>Q:</strong> Where can you inspect what a subagent did?
+<strong>A:</strong> In its JSONL log under <code>.harness/subagents</code>.</p>
+<p><strong>Q:</strong> Which workshop lesson is the most important?
+<strong>A:</strong> Ralph verifies structure, not substance, so real verification needs tests or an evaluation harness.</p><div class="widget" id="w9"><h3>Interactive lab: Ralph continuations and subagent context savings</h3>
+<p>Teaching simulation, not the harness. Left: how many forced continuations a plan needs. Right: how large the parent's context grows with and without subagents.</p>
+<div style="display:flex;flex-wrap:wrap;gap:24px">
+<div style="flex:1;min-width:280px"><b>A. Ralph loop</b><br>
+<label>Plan tasks: <input id="n9" type="range" min="3" max="20" value="10"> <b id="n9v"></b></label><br>
+<label>Tasks the agent finishes before it tries to stop: <input id="k9" type="range" min="1" max="8" value="2"> <b id="k9v"></b></label><br>
+<label>Ralph continuation cap: <input id="c9" type="range" min="0" max="15" value="10"> <b id="c9v"></b></label><br>
+<label><input type="checkbox" id="r9" checked> Ralph enabled (/ralph)</label><br>
+<label><input type="checkbox" id="b9"> One task is blocked (stays open)</label>
+<pre id="o9" style="white-space:pre-wrap"></pre></div>
+<div style="flex:1;min-width:280px"><b>B. Subagents</b><br>
+<label>Independent tasks: <input id="t9" type="range" min="1" max="10" value="3"> <b id="t9v"></b></label><br>
+<label>Tool output per task (tokens): <input id="x9" type="range" min="2000" max="30000" step="1000" value="12000"> <b id="x9v"></b></label><br>
+<label>Summary returned per subagent (tokens): <input id="s9" type="range" min="100" max="1500" step="50" value="400"> <b id="s9v"></b></label>
+<pre id="p9" style="white-space:pre-wrap"></pre>
+<canvas id="cv9" width="300" height="120" style="width:100%;max-width:300px;border:1px solid #8884;border-radius:6px"></canvas></div>
+</div>
+<p style="font-size:13px">Simplifications: every task takes the same effort; Ralph's semantic check always agrees with the plan; the parent keeps all tool output when it works alone. Real runs vary.</p></div>
+<script>
+(function(){
+const $=i=>document.getElementById(i);
+function draw(){
+ ['n9','k9','c9','t9','x9','s9'].forEach(i=>$(i+'v').textContent=$(i).value);
+ const n=+$('n9').value,k=+$('k9').value,cap=+$('c9').value,on=$('r9').checked,blocked=$('b9').checked;
+ let done=0,stops=0,cont=0,log=[];const target=blocked?n-1:n;
+ while(true){
+  const step=Math.min(k,target-done);done+=step;stops++;
+  log.push("Stop "+stops+": "+done+"/"+n+" done"+(blocked?" (1 blocked)":""));
+  if(done>=target&&!blocked)break;
+  if(!on){log.push("Ralph off: control returns to you with work left.");break;}
+  cont++;
+  if(cont>cap){log.push("Cap reached: Ralph hands control back.");break;}
+  log.push("  -> Ralph continuation #"+cont+" (fresh context)");
+  if(stops>60)break;
+ }
+ const ok=!blocked&&done>=n;
+ $('o9').textContent=log.join("\n")+"\nResult: "+(ok?"plan complete":"stopped with "+(n-done)+" open")+"; semantic checks run: "+(ok?1:0)+"; continuations used: "+cont;
+ const t=+$('t9').value,x=+$('x9').value,s=+$('s9').value,base=4000;
+ const solo=base+t*x,sub=base+t*s;
+ $('p9').textContent="Parent alone: "+solo.toLocaleString()+" tokens\nWith subagents: "+sub.toLocaleString()+" tokens ("+Math.round(100*sub/solo)+"%)\nSubagent work still costs tokens: "+(t*x).toLocaleString()+" across "+t+" separate contexts.";
+ const c=$('cv9'),g=c.getContext('2d');g.clearRect(0,0,300,120);
+ const mx=solo;[["alone",solo,'#999'],["subagents",sub,'#2b6fd6']].forEach((r,i)=>{const w=270*r[1]/mx;g.fillStyle=r[2];g.fillRect(10,15+i*50,w,28);g.fillStyle='#888';g.font='11px sans-serif';g.fillText(r[0],12,12+i*50)});
+}
+['n9','k9','c9','r9','b9','t9','x9','s9'].forEach(i=>$(i).oninput=draw);draw();
+})();
+</script>
+</main>
+<script type="module">import m from "https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.esm.min.mjs";m.initialize({startOnLoad:false,theme:matchMedia('(prefers-color-scheme: dark)').matches?'dark':'default'});await m.run({querySelector:'.mermaid'});</script>
+</body></html>

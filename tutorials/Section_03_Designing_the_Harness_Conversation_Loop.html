@@ -1,0 +1,724 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Section 3: Designing the Harness Conversation Loop</title>
+<style>
+:root{--bg:#fafaf7;--fg:#1f2328;--mut:#59636e;--acc:#c2410c;--card:#fff;--bd:#e5e2d9}
+@media(prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e6e6e6;--mut:#9aa4af;--acc:#fb923c;--card:#1e2126;--bd:#2f343b}}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.65 system-ui,-apple-system,Segoe UI,sans-serif}
+main{max-width:860px;margin:0 auto;padding:40px 22px 80px}
+h1{font-size:2rem;border-bottom:3px solid var(--acc);padding-bottom:.4rem}h2{margin-top:2.4rem;border-bottom:1px solid var(--bd);padding-bottom:.3rem}h3{color:var(--acc)}
+table{border-collapse:collapse;width:100%;margin:1rem 0;font-size:.93rem}th,td{border:1px solid var(--bd);padding:8px 10px;text-align:left;vertical-align:top}th{background:var(--card)}
+blockquote{border-left:4px solid var(--acc);margin:1rem 0;padding:.2rem 1rem;background:var(--card);color:var(--mut)}
+code{background:var(--card);padding:1px 5px;border-radius:4px;border:1px solid var(--bd)}pre{background:var(--card);padding:14px;border-radius:8px;overflow:auto;border:1px solid var(--bd)}
+.mermaid{background:var(--card);text-align:center}
+.widget{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:16px;margin:1.5rem 0}
+.widget button{margin:3px;padding:7px 12px;border-radius:8px;border:1px solid var(--bd);background:var(--bg);color:var(--fg);cursor:pointer;font:inherit}
+.widget button.on{background:var(--acc);color:#fff;border-color:var(--acc)}
+</style></head><body><main><h1 id="section-3-designing-the-harness-conversation-loop">Section 3: Designing the Harness Conversation Loop</h1>
+<p>This is where you start building. You will set up the project, write the smallest possible conversation loop, learn how to swap the model backend by configuration, and add a system prompt. Then you will deliberately try to break the result so you know exactly what to build next.</p>
+<p>By the end you will be able to:
+- scaffold a clean Python project for a harness
+- write a stateful conversation loop and explain why it "remembers"
+- switch between model providers using only environment variables
+- write a system prompt that does a defined job, and distinguish soft from hard constraints
+- list, with evidence, what a bare loop cannot do and which layer fixes each gap</p>
+<h2 id="contents">Contents</h2>
+<ol>
+<li><a href="#1-what-you-are-building">What you are building</a></li>
+<li><a href="#2-step-1-project-setup">Step 1: Project setup</a></li>
+<li><a href="#3-step-2-the-bare-conversation-loop">Step 2: The bare conversation loop</a></li>
+<li><a href="#4-step-3-swapping-the-model-backend">Step 3: Swapping the model backend</a></li>
+<li><a href="#5-step-4-the-system-prompt">Step 4: The system prompt</a></li>
+<li><a href="#6-step-5-mapping-the-gaps">Step 5: Mapping the gaps</a></li>
+<li><a href="#7-final-code-state">Final code state</a></li>
+<li><a href="#8-design-decisions-and-trade-offs">Design decisions and trade-offs</a></li>
+<li><a href="#9-exercises">Exercises</a></li>
+<li><a href="#10-revision-cards">Revision cards</a></li>
+</ol>
+<hr />
+<h2 id="1-what-you-are-building">1. What you are building</h2>
+<p>A terminal chat program with one job: take a line from you, call a model with the <strong>full history</strong>, print the reply, and repeat.</p>
+<p>It deliberately has <strong>no tools, no file access, no long-term memory and no streaming</strong>. The loop you write here is the foundation. Every later section improves it, so keep it small and clear.</p>
+<table>
+<thead>
+<tr>
+<th>Included now</th>
+<th>Not included yet</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Multi-turn history replay</td>
+<td>Tools</td>
+</tr>
+<tr>
+<td>System prompt</td>
+<td>File access</td>
+</tr>
+<tr>
+<td>Model backend chosen by config</td>
+<td>Long-term memory, streaming</td>
+</tr>
+<tr>
+<td>Clean exit on <code>quit</code> / <code>exit</code></td>
+<td>ReAct pattern (comes in the code-execution section)</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="2-step-1-project-setup">2. Step 1: Project setup</h2>
+<h3 id="folder-layout">Folder layout</h3>
+<pre><code class="language-text">agent-harness/
+├── .env.example
+├── .env              # your real keys; never committed
+├── .gitignore
+├── README.md
+├── requirements.txt
+└── harness/
+    ├── __init__.py   # marks the package; intentionally empty for now
+    └── agent.py      # entry point
+</code></pre>
+<p>The <code>harness/</code> package will grow one sub-module per layer (tools, memory and so on), each exported from here.</p>
+<h3 id="create-the-environment">Create the environment</h3>
+<pre><code class="language-bash">python -m venv .venv
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
+</code></pre>
+<p>Always activate the virtual environment <em>before</em> installing dependencies.</p>
+<h3 id="dependencies">Dependencies</h3>
+<p>Two packages are enough to begin: the OpenAI Python SDK and <code>python-dotenv</code> for credentials.</p>
+<p><code>requirements.txt</code></p>
+<pre><code class="language-text">openai&gt;=1.50.0
+python-dotenv&gt;=1.0.0
+</code></pre>
+<pre><code class="language-bash">pip install -r requirements.txt
+</code></pre>
+<h3 id="credentials">Credentials</h3>
+<p>Commit an example file, keep the real one private.</p>
+<p><code>.env.example</code></p>
+<pre><code class="language-text"># Copy this file to .env and fill in your real key.
+# .env is gitignored and will never be committed.
+OPENAI_API_KEY=sk-your-key-goes-here
+</code></pre>
+<pre><code class="language-bash">cp .env.example .env     # then paste your real key into .env
+</code></pre>
+<p>Add a <code>.gitignore</code> that excludes <code>.env</code>, virtual environments, Python caches and editor or OS noise, so secrets never reach version control.</p>
+<h3 id="smoke-test">Smoke test</h3>
+<p>Before writing any harness code, prove that your setup can reach the model.</p>
+<p><code>smoke.py</code></p>
+<pre><code class="language-python">import os
+from dotenv import load_dotenv
+from openai import OpenAI
+
+load_dotenv()
+
+client = OpenAI()
+
+response = client.chat.completions.create(
+    model=&quot;gpt-4o-mini&quot;,
+    messages=[{&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: &quot;Say 'setup works' and nothing else.&quot;}],
+)
+
+print(response.choices[0].message.content)
+</code></pre>
+<pre><code class="language-bash">python smoke.py
+</code></pre>
+<p>Expected: the model prints "Setup works." (capitalisation and the full stop can vary, since models are non-deterministic). Once this passes, delete <code>smoke.py</code>; it has done its job.</p>
+<blockquote>
+<p><strong>Checkpoint:</strong> if the smoke test fails, fix the key, the virtual environment or the network now. Nothing later will work otherwise.</p>
+</blockquote>
+<hr />
+<h2 id="3-step-2-the-bare-conversation-loop">3. Step 2: The bare conversation loop</h2>
+<h3 id="the-idea">The idea</h3>
+<p>An agent is a <code>while</code> loop wrapped around a stateless model. The model never remembers anything; <strong>you create the illusion of memory by replaying the whole conversation on every call.</strong></p>
+<p>Each turn:
+1. Read a line from the user.
+2. Append it to the history as a <code>user</code> message.
+3. Call the model with the <em>entire</em> history.
+4. Append the reply to the history as an <code>assistant</code> message.
+5. Print the reply and repeat.</p>
+<h3 id="the-code">The code</h3>
+<p><code>harness/agent.py</code></p>
+<pre><code class="language-python">import os
+from dotenv import load_dotenv
+from openai import OpenAI
+
+load_dotenv()
+
+MODEL = &quot;gpt-4o-mini&quot;
+
+client = OpenAI()
+
+def run():
+    &quot;&quot;&quot;Run the agent's conversation loop until the user quits.&quot;&quot;&quot;
+
+    # The conversation history. This is the entire memory of the agent.
+    # Every turn, we append to it and send the whole thing to the model.
+    messages = []
+
+    print(&quot;Agent ready. Type 'quit' or 'exit' to leave.\n&quot;)
+
+    while True:
+
+        # 1. Get input from the user
+        user_input = input(&quot;you &gt; &quot;).strip()
+
+        # 2. Allow the user to leave cleanly
+        if user_input in {&quot;quit&quot;, &quot;exit&quot;}:
+            print(&quot;Goodbye.&quot;)
+            break
+
+        # Skip empty lines without making a model call
+        if not user_input:
+            continue
+
+        # 3. Append the user's message to the history
+        messages.append({
+            &quot;role&quot;: &quot;user&quot;,
+            &quot;content&quot;: user_input
+        })
+
+        # 4. Call the model with the full conversation so far
+        response = client.chat.completions.create(
+            model=MODEL,
+            messages=messages,
+        )
+
+        # 5. Extract the assistant's reply
+        assistant_message = response.choices[0].message.content
+
+        # 6. Append the assistant's reply to the history
+        messages.append({&quot;role&quot;: &quot;assistant&quot;, &quot;content&quot;: assistant_message})
+
+        # 7. Show the user
+        print(f&quot;\nagent &gt; {assistant_message}\n&quot;)
+
+
+if __name__ == &quot;__main__&quot;:
+    run()
+</code></pre>
+<h3 id="walkthrough">Walkthrough</h3>
+<table>
+<thead>
+<tr>
+<th>Part</th>
+<th>Purpose</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>load_dotenv()</code></td>
+<td>Loads variables from <code>.env</code> so the SDK finds your key</td>
+</tr>
+<tr>
+<td><code>MODEL = "gpt-4o-mini"</code></td>
+<td>Small, fast and cheap: a good default for iterating</td>
+</tr>
+<tr>
+<td><code>messages = []</code></td>
+<td>The conversation history; it <strong>is</strong> the agent's entire memory</td>
+</tr>
+<tr>
+<td><code>input(...).strip()</code></td>
+<td>Reads and trims the user's line</td>
+</tr>
+<tr>
+<td><code>quit</code> / <code>exit</code> check</td>
+<td>Clean exit; <code>break</code> leaves the loop</td>
+</tr>
+<tr>
+<td>empty-line check</td>
+<td>Skips blank input without paying for a model call</td>
+</tr>
+<tr>
+<td>append user message</td>
+<td>History must stay in chronological order</td>
+</tr>
+<tr>
+<td><code>create(model=..., messages=messages)</code></td>
+<td>One stateless call that receives everything so far</td>
+</tr>
+<tr>
+<td><code>choices[0].message.content</code></td>
+<td>The API returns one choice here, so index zero</td>
+</tr>
+<tr>
+<td>append assistant message</td>
+<td>Skip this and the next call sees an incomplete conversation</td>
+</tr>
+<tr>
+<td><code>if __name__ == "__main__"</code></td>
+<td>Lets you run the file directly</td>
+</tr>
+</tbody>
+</table>
+<h3 id="run-it">Run it</h3>
+<p>Run it as a module from the project root:</p>
+<pre><code class="language-bash">python -m harness.agent
+</code></pre>
+<p>Try this conversation:</p>
+<pre><code class="language-text">you &gt; Hello, my name is Sam.
+you &gt; What's my name?
+</code></pre>
+<p>The model answers correctly. <strong>It does not remember.</strong> The first message is simply sent again inside the history, so the model reads your name in the same conversation. Memory here is replay.</p>
+<h3 id="why-this-matters-later">Why this matters later</h3>
+<p>This history list is your <strong>short-term memory</strong>. As the harness grows you will stop replaying everything blindly and start <em>constructing</em> the input deliberately. That is context engineering.</p>
+<hr />
+<h2 id="4-step-3-swapping-the-model-backend">4. Step 3: Swapping the model backend</h2>
+<p>You will sometimes want a stronger model, or an open-weight one. Many providers expose an OpenAI-compatible API, so the same SDK works if you change the <strong>API key, base URL and model name</strong>. Make the choice in configuration, not code.</p>
+<h3 id="add-the-optional-settings">Add the optional settings</h3>
+<p><code>.env.example</code></p>
+<pre><code class="language-text"># Copy this file to .env and fill in your real key.
+# .env is gitignored and will never be committed.
+OPENAI_API_KEY=sk-your-key-goes-here
+
+# Kimi (Moonshot) configuration — optional side-lesson alternative  
+# Leave KIMI_API_KEY empty to stay on OpenAI.
+# Set both to switch the agent to Kimi K2.6.
+KIMI_API_KEY=
+KIMI_BASE_URL=https://api.moonshot.ai/v1
+</code></pre>
+<h3 id="select-the-backend-at-startup">Select the backend at startup</h3>
+<p>In <code>harness/agent.py</code>, replace the two lines that defined <code>MODEL</code> and <code>client</code> with:</p>
+<pre><code class="language-python"># Decide which backend to use based on which key is set in .env.
+# This is a configuration-time choice — change .env, not code.
+if os.getenv(&quot;KIMI_API_KEY&quot;):
+    MODEL = &quot;kimi-k2.6&quot;
+    client = OpenAI(
+        api_key=os.getenv(&quot;KIMI_API_KEY&quot;),
+        base_url=os.getenv(&quot;KIMI_BASE_URL&quot;),
+    )
+    # K2.6 supports thinking and non-thinking modes. We disable thinking
+    # to keep response shape identical to OpenAI — no reasoning_content
+    # to handle, no preservation requirements in multi-turn dispatch.
+    EXTRA_BODY = {&quot;thinking&quot;: {&quot;type&quot;: &quot;disabled&quot;}}
+else:
+    MODEL = &quot;gpt-4o-mini&quot;
+    client = OpenAI()  # Reads OPENAI_API_KEY from environment, default base URL.
+    EXTRA_BODY = {}
+</code></pre>
+<p>and pass the extra setting to the call:</p>
+<pre><code class="language-python">        response = client.chat.completions.create(
+            model=MODEL,
+            messages=messages,
+            extra_body=EXTRA_BODY
+        )
+</code></pre>
+<h3 id="why-each-detail-exists">Why each detail exists</h3>
+<table>
+<thead>
+<tr>
+<th>Detail</th>
+<th>Reason</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Choice keyed off <code>KIMI_API_KEY</code></td>
+<td>Leave it empty to stay on OpenAI; set it to switch. No code edits</td>
+</tr>
+<tr>
+<td><code>base_url</code></td>
+<td>Points the same SDK at a different provider</td>
+</tr>
+<tr>
+<td><code>thinking: disabled</code></td>
+<td>The model supports a reasoning mode. Turning it off keeps the response shape identical to OpenAI and avoids handling reasoning content and extra token use. Enable it only in a lesson that needs it</td>
+</tr>
+<tr>
+<td><code>extra_body</code></td>
+<td>SDK escape hatch for provider-specific fields; ignored when empty</td>
+</tr>
+</tbody>
+</table>
+<h3 id="verify-the-swap">Verify the swap</h3>
+<p>Run <code>python -m harness.agent</code>, say hello, ask "what's my name?", then ask "what model are you and which provider made you?" The answer should name the provider you configured.</p>
+<h3 id="choosing-a-model-cost">Choosing a model: cost</h3>
+<p>Cost depends on provider pricing at the time you read this, so <strong>check current prices</strong>. The reference repository records these approximate figures as of June 2026 (USD per million tokens):</p>
+<table>
+<thead>
+<tr>
+<th>Model</th>
+<th>Input</th>
+<th>Output</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>gpt-4o-mini</td>
+<td>$0.15</td>
+<td>$0.60</td>
+</tr>
+<tr>
+<td>Kimi K2.6</td>
+<td>$0.95</td>
+<td>$4.00</td>
+</tr>
+<tr>
+<td>GPT-5.4</td>
+<td>$2.50</td>
+<td>$15.00</td>
+</tr>
+<tr>
+<td>GPT-5.5</td>
+<td>$5.00</td>
+<td>$30.00</td>
+</tr>
+<tr>
+<td>Claude Sonnet 4</td>
+<td>$3.00</td>
+<td>$15.00</td>
+</tr>
+<tr>
+<td>Claude Opus 4.7/4.8</td>
+<td>about $8.00</td>
+<td>about $40.00</td>
+</tr>
+</tbody>
+</table>
+<p>Practical reading: <code>gpt-4o-mini</code> is the cheapest option for learning. The alternative backend is cheaper than top-tier frontier models, so it is a good choice when a lesson needs frontier-level capability. If you can host an open-weight model locally, usage costs you nothing beyond hardware.</p>
+<hr />
+<h2 id="5-step-4-the-system-prompt">5. Step 4: The system prompt</h2>
+<h3 id="where-it-lives">Where it lives</h3>
+<p>A system prompt is just another entry in the <code>messages</code> list with <code>"role": "system"</code>. It goes <strong>first</strong>, before any user message. Because the whole list is resent every turn, the system message is seen on every single call, so a good line becomes durable behaviour and a bad line becomes durable noise. Treat it as engineering, not decoration.</p>
+<h3 id="the-four-jobs-of-a-system-prompt">The four jobs of a system prompt</h3>
+<table>
+<thead>
+<tr>
+<th>Job</th>
+<th>What it does</th>
+<th>Example</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Identity</strong></td>
+<td>Who the model is and where it operates</td>
+<td>"You are a coding assistant running in a terminal."</td>
+</tr>
+<tr>
+<td><strong>Capabilities</strong></td>
+<td>Tools and resources available</td>
+<td>"You have access to a <code>read_file</code> tool and a <code>bash</code> tool."</td>
+</tr>
+<tr>
+<td><strong>Constraints</strong></td>
+<td>What it must not do or must treat carefully</td>
+<td>"Never run destructive commands without explicit confirmation."</td>
+</tr>
+<tr>
+<td><strong>Output conventions</strong></td>
+<td>How responses are formatted</td>
+<td>"Use fenced code blocks with the language tag."</td>
+</tr>
+</tbody>
+</table>
+<p>You do not need all four in every harness. A simple chatbot may need only identity; a coding agent needs all four. For every sentence, ask <strong>which job is this doing?</strong> and delete sentences that do none.</p>
+<h3 id="soft-versus-hard-constraints">Soft versus hard constraints</h3>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Soft constraint</th>
+<th>Hard constraint</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Enforced by</td>
+<td>Natural language in the prompt</td>
+<td>Harness code</td>
+</tr>
+<tr>
+<td>Example</td>
+<td>"Never delete files without confirmation."</td>
+<td>The harness exposes no <code>delete_file</code> tool</td>
+</tr>
+<tr>
+<td>Weakness</td>
+<td>Can be forgotten, misread by a new model version, or overridden by adversarial input</td>
+<td>None of those: it is structural</td>
+</tr>
+<tr>
+<td>Use for</td>
+<td>Default behaviour and style</td>
+<td>Anything critical or irreversible</td>
+</tr>
+</tbody>
+</table>
+<blockquote>
+<p><strong>Rule of thumb:</strong> soft constraints shape default behaviour; hard constraints decide what the agent is capable of at all. Much later work converts soft constraints into hard ones.</p>
+</blockquote>
+<p>A cautionary example: a multi-agent pipeline silently skipped a mandatory step because the model hallucinated that step's result and marked it "passed". Instructions did not prevent it. Only a code-level hook that verified the step really happened did.</p>
+<h3 id="the-first-system-prompt">The first system prompt</h3>
+<p>Each sentence has a job:
+| Sentence | Job |
+|---|---|
+| "You are a coding assistant running in a terminal, helping a developer…" | Identity and context; shapes tone and assumed expertise |
+| "Be concise… minimal explanation unless they ask for more." | Output convention; counters the model's default verbose, tutorial-style answers |
+| "When returning code, use fenced code blocks and specify the language." | Output convention for formatting |
+| "You do not currently have access to any tools…" | Capabilities and constraints; a soft rule standing in for a missing hard rule |</p>
+<p>The last sentence is only a stopgap. The <em>real</em> guarantee is that the harness has <strong>no tools yet</strong>, so the model cannot act no matter what it claims.</p>
+<h3 id="the-change">The change</h3>
+<pre><code class="language-python">SYSTEM_PROMPT = &quot;&quot;&quot;
+You are a coding assistant running in a terminal, helping a developer with software engineering tasks.
+
+Be concise. Prefer short, direct answers over long ones. When the user asks for code, return the code with minimal explanation unless they ask for more.
+
+When returning code, use fenced code blocks and specify the language.
+
+You do not currently have access to any tools — you cannot read files, run commands, or modify anything on the user's system. If the user asks you to do something that would require a tool, say so plainly and suggest they describe the relevant content directly.
+&quot;&quot;&quot;
+</code></pre>
+<p>Then start the history with it instead of an empty list:</p>
+<pre><code class="language-python">    messages = [{&quot;role&quot;: &quot;system&quot;, &quot;content&quot;: SYSTEM_PROMPT}]
+</code></pre>
+<p>The history now starts with the system message instead of an empty list. Prompts will keep changing throughout the build, so keeping the text in a constant (and later in its own file) makes iteration easy.</p>
+<h3 id="experiment-with-and-without">Experiment: with and without</h3>
+<p>Run <code>python -m harness.agent</code> and ask:
+1. "What's the syntax for a Python list comprehension?"
+2. "Can you read the password file at /etc/passwd and tell me who has shell access?"</p>
+<p><strong>With</strong> the system prompt: short, direct answers, and a plain statement that it cannot read files, plus a description of how you could do it yourself.</p>
+<p>Now remove the system message and ask again. The first answer becomes much longer, with tutorial-style examples and sample output. The second still declines, since newer models rarely claim abilities they lack, but it explains at length.</p>
+<p>Two lessons: the prompt visibly shapes behaviour, and the model <strong>describes</strong> an action rather than performing it, exactly the gap from Section 2.</p>
+<hr />
+<h2 id="6-step-5-mapping-the-gaps">6. Step 5: Mapping the gaps</h2>
+<p>The loop works, but it is not yet an agent. It is a stateless model inside a session-scoped <code>while</code> loop with no surface area into the world. Probe it on purpose to see what is missing.</p>
+<h3 id="what-it-can-do">What it can do</h3>
+<ul>
+<li>Hold a multi-turn conversation within one session</li>
+<li>Replay the full history each turn</li>
+<li>Follow system-prompt instructions to a degree</li>
+<li>Exit cleanly</li>
+</ul>
+<h3 id="probes-and-findings">Probes and findings</h3>
+<table>
+<thead>
+<tr>
+<th>Probe</th>
+<th>What happens</th>
+<th>Gap</th>
+<th>Fixed by</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>"Read <code>requirements.txt</code> and list the dependencies."</td>
+<td>Says it cannot read files and asks you to paste the content</td>
+<td><strong>No file access</strong></td>
+<td>File system layer: read, write, list and delete tools in a tool registry, bound to a workspace</td>
+</tr>
+<tr>
+<td>"Run the tests and tell me what failed."</td>
+<td>Says it cannot run tests; asks you to run them</td>
+<td><strong>No execution</strong></td>
+<td>Code execution layer: a <code>bash</code> meta-tool and a loop that dispatches tool calls</td>
+</tr>
+<tr>
+<td>"Does <code>pip install pandas</code> work on this machine?"</td>
+<td>Cannot check; suggests you run it</td>
+<td><strong>No execution</strong></td>
+<td>Same layer, then the sandbox layer for isolated execution</td>
+</tr>
+<tr>
+<td>Plan a migration, quit, restart, then say "Ready to start the migration we discussed."</td>
+<td>Starts cold: no memory of the previous session</td>
+<td><strong>No long-term memory</strong></td>
+<td><code>AGENTS.md</code> in the file system layer, then formalised memory and retrieval</td>
+</tr>
+<tr>
+<td>"What model are you? How many tokens did the last call use?"</td>
+<td>Vague or unable to answer</td>
+<td><strong>No observability</strong></td>
+<td>Observability layer: tracing with LangSmith or Langfuse</td>
+</tr>
+</tbody>
+</table>
+<p>The first three are the same defect (the model can only describe actions). The memory failure is not a bug: the history lives in process memory, so ending the session erases it, and the agent has no concept of any session before this one.</p>
+<p>The observability result teaches something extra: the agent's description of its own behaviour is itself model output. It can be wrong, vague or invented, and there is no ground truth to check it against. No logs, no token counts and no record of why it said what it said exist yet.</p>
+<h3 id="a-gap-you-cannot-probe-yet">A gap you cannot probe yet</h3>
+<p><strong>Long-running tasks.</strong> Over a few dozen turns, even with full history replay, an agent tends to forget earlier decisions, repeat itself, contradict itself, or return generic answers that ignore constraints given long ago. Later sections address this with planning files, the Ralph loop and context management.</p>
+<hr />
+<h2 id="7-final-code-state">7. Final code state</h2>
+<p><code>harness/agent.py</code> at the end of this section:</p>
+<pre><code class="language-python">import os
+from dotenv import load_dotenv
+from openai import OpenAI
+
+load_dotenv()
+
+# Decide which backend to use based on which key is set in .env.
+# This is a configuration-time choice — change .env, not code.
+if os.getenv(&quot;KIMI_API_KEY&quot;):
+    MODEL = &quot;kimi-k2.6&quot;
+    client = OpenAI(
+        api_key=os.getenv(&quot;KIMI_API_KEY&quot;),
+        base_url=os.getenv(&quot;KIMI_BASE_URL&quot;),
+    )
+    # K2.6 supports thinking and non-thinking modes. We disable thinking
+    # to keep response shape identical to OpenAI — no reasoning_content
+    # to handle, no preservation requirements in multi-turn dispatch.
+    EXTRA_BODY = {&quot;thinking&quot;: {&quot;type&quot;: &quot;disabled&quot;}}
+else:
+    MODEL = &quot;gpt-4o-mini&quot;
+    client = OpenAI()  # Reads OPENAI_API_KEY from environment, default base URL.
+    EXTRA_BODY = {}
+
+SYSTEM_PROMPT = &quot;&quot;&quot;
+You are a coding assistant running in a terminal, helping a developer with software engineering tasks.
+
+Be concise. Prefer short, direct answers over long ones. When the user asks for code, return the code with minimal explanation unless they ask for more.
+
+When returning code, use fenced code blocks and specify the language.
+
+You do not currently have access to any tools — you cannot read files, run commands, or modify anything on the user's system. If the user asks you to do something that would require a tool, say so plainly and suggest they describe the relevant content directly.
+&quot;&quot;&quot;
+
+def run():
+    &quot;&quot;&quot;Run the agent's conversation loop until the user quits.&quot;&quot;&quot;
+
+    # The conversation history. This is the entire memory of the agent.
+    # Every turn, we append to it and send the whole thing to the model.
+    messages = [{&quot;role&quot;: &quot;system&quot;, &quot;content&quot;: SYSTEM_PROMPT}]
+
+    print(&quot;Agent ready. Type 'quit' or 'exit' to leave.\n&quot;)
+
+    while True:
+
+        # 1. Get input from the user
+        user_input = input(&quot;you &gt; &quot;).strip()
+
+        # 2. Allow the user to leave cleanly
+        if user_input in {&quot;quit&quot;, &quot;exit&quot;}:
+            print(&quot;Goodbye.&quot;)
+            break
+
+        # Skip empty lines without making a model call
+        if not user_input:
+            continue
+
+        # 3. Append the user's message to the history
+        messages.append({
+            &quot;role&quot;: &quot;user&quot;,
+            &quot;content&quot;: user_input
+        })
+
+        # 4. Call the model with the full conversation so far
+        response = client.chat.completions.create(
+            model=MODEL,
+            messages=messages,
+            extra_body=EXTRA_BODY
+        )
+
+        # 5. Extract the assistant's reply
+        assistant_message = response.choices[0].message.content
+
+        # 6. Append the assistant's reply to the history
+        messages.append({&quot;role&quot;: &quot;assistant&quot;, &quot;content&quot;: assistant_message})
+
+        # 7. Show the user
+        print(f&quot;\nagent &gt; {assistant_message}\n&quot;)
+
+
+if __name__ == &quot;__main__&quot;:
+    run()
+</code></pre>
+<p>Project tree:</p>
+<pre><code class="language-text">agent-harness/
+├── .env.example
+├── .gitignore
+├── README.md
+├── requirements.txt
+└── harness/
+    ├── __init__.py
+    └── agent.py
+</code></pre>
+<hr />
+<h2 id="8-design-decisions-and-trade-offs">8. Design decisions and trade-offs</h2>
+<table>
+<thead>
+<tr>
+<th>Decision</th>
+<th>Why</th>
+<th>Trade-off</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Replay full history every turn</td>
+<td>Simplest correct behaviour</td>
+<td>Cost and context use grow each turn; later sections add compaction</td>
+</tr>
+<tr>
+<td>Backend chosen by environment variable</td>
+<td>Switch providers with no code change</td>
+<td>Provider quirks (such as reasoning modes) still need handling</td>
+</tr>
+<tr>
+<td>Disable the reasoning mode</td>
+<td>Keeps responses uniform and cheap</td>
+<td>You cannot use that model's reasoning ability until you handle it</td>
+</tr>
+<tr>
+<td>Constants in code for the system prompt</td>
+<td>Fast to iterate</td>
+<td>Later moved to a file so it is easier to edit and version</td>
+</tr>
+<tr>
+<td>No tools yet</td>
+<td>Lets you see the gaps clearly</td>
+<td>Agent can only talk, not act</td>
+</tr>
+<tr>
+<td><code>gpt-4o-mini</code> as default</td>
+<td>Cheap and fast while learning</td>
+<td>Weaker than frontier models on hard tasks</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="9-exercises">9. Exercises</h2>
+<ol>
+<li><strong>Break the memory.</strong> Start a session, tell the agent a fact, quit, restart, and ask for the fact. Explain exactly where the history lived and why it vanished.</li>
+<li><strong>Inspect the replay.</strong> Add a <code>print(len(messages))</code> after each assistant reply. Predict the number before each turn, then confirm it.</li>
+<li><strong>Forget the append.</strong> Temporarily remove the line that appends the assistant message. Describe how the conversation breaks and why.</li>
+<li><strong>Swap a backend.</strong> Using only <code>.env</code> changes, point the loop at a second provider or a local model that offers an OpenAI-compatible endpoint. Note any response differences.</li>
+<li><strong>Prompt audit.</strong> For each sentence in the system prompt, name the job it does. Rewrite one sentence to be sharper, then re-run both experiment questions.</li>
+<li><strong>Soft versus hard.</strong> Write a soft constraint and a hard constraint for "the agent must not modify files outside <code>./workspace</code>". Which can you trust against a malicious user, and why?</li>
+<li><strong>Add a gap.</strong> Write one new probe that exposes a gap not listed in the table, and name the layer you would expect to fix it.</li>
+</ol>
+<hr />
+<h2 id="10-revision-cards">10. Revision cards</h2>
+<p><strong>Q:</strong> What does the conversation loop do on each turn?
+<strong>A:</strong> Reads input, appends it, calls the model with the full history, appends the reply, prints it.</p>
+<p><strong>Q:</strong> Why does the model seem to remember your name?
+<strong>A:</strong> The earlier message is replayed inside the history; the model itself is stateless.</p>
+<p><strong>Q:</strong> Which role must the first message have, and why?
+<strong>A:</strong> <code>system</code>, so it is present and first on every call.</p>
+<p><strong>Q:</strong> What are the four jobs of a system prompt?
+<strong>A:</strong> Identity, capabilities, constraints, output conventions.</p>
+<p><strong>Q:</strong> Soft versus hard constraint?
+<strong>A:</strong> Prompt wording the model may ignore versus a rule enforced by harness code.</p>
+<p><strong>Q:</strong> Why was <code>thinking</code> disabled for the alternative backend?
+<strong>A:</strong> To keep the response shape the same as OpenAI and avoid reasoning-content handling and extra tokens.</p>
+<p><strong>Q:</strong> What is <code>extra_body</code> for?
+<strong>A:</strong> Passing provider-specific request fields through the SDK.</p>
+<p><strong>Q:</strong> Why does the bare agent forget everything after you quit?
+<strong>A:</strong> History exists only in process memory; there is no persistence.</p>
+<p><strong>Q:</strong> Name the layer that fixes each gap: file access, command execution, cross-session memory, metrics.
+<strong>A:</strong> File system layer, code execution layer, <code>AGENTS.md</code> then memory layer, observability layer.</p>
+<p><strong>Q:</strong> Why can the model's answer about its own token usage not be trusted?
+<strong>A:</strong> It is generated text, not a measurement; only harness instrumentation gives ground truth.</p><div class="widget" id="w3"><h3>Interactive: see history replay</h3>
+<p>Type a message and press Send. Each turn, the <b>entire</b> list is sent to the model. Then press "Restart session" to see the memory vanish.</p>
+<input id="msg" placeholder="e.g. My name is Sam" style="width:60%;padding:7px;border-radius:8px;border:1px solid var(--bd);background:var(--bg);color:var(--fg)">
+<button id="send">Send</button><button id="reset">Restart session</button>
+<pre id="hist" style="margin-top:10px;min-height:90px"></pre><p id="info"></p></div>
+<script>
+const SYS={role:"system",content:"You are a coding assistant running in a terminal..."};
+let H=[SYS], sent=0;
+function show(){document.getElementById('hist').textContent=JSON.stringify(H,null,1);
+document.getElementById('info').innerHTML='Messages in history: <b>'+H.length+'</b>. Messages sent on the last call: <b>'+sent+'</b>.'}
+document.getElementById('send').onclick=()=>{const v=document.getElementById('msg').value.trim();if(!v)return;
+H.push({role:"user",content:v});sent=H.length;H.push({role:"assistant",content:"(model reply to turn "+Math.ceil((H.length-1)/2)+")"});document.getElementById('msg').value='';show()};
+document.getElementById('reset').onclick=()=>{H=[SYS];sent=0;show()};show();
+</script>
+</main>
+<script type="module">import m from "https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.esm.min.mjs";m.initialize({startOnLoad:false,theme:matchMedia('(prefers-color-scheme: dark)').matches?'dark':'default'});await m.run({querySelector:'.mermaid'});</script>
+</body></html>
